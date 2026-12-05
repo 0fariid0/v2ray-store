@@ -80,6 +80,11 @@ if(!preg_match('/\A[A-Za-z0-9]{30}\z/D', $token)){
             echo base64_encode(implode("\n", array_map('strval', $storedLinks)));
             exit();
         };
+        // The legacy formatter only builds UUID/Trojan links. Rebuilding SS through
+        // it loses the cipher and may overwrite the rotated URI in the order.
+        foreach ((array)$storedLinks as $link) {
+            if (is_string($link) && stripos($link,'ss://')===0) $serveStoredLinks();
+        }
         $panelResponse = getJson($server_id);
         if(!is_object($panelResponse) || !isset($panelResponse->obj) || !is_iterable($panelResponse->obj)){
             $serveStoredLinks();
