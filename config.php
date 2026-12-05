@@ -8248,7 +8248,7 @@ function v2raystore_cancelPendingPayByUser($hashId, $userId){
     $userId = intval($userId);
     if($hashId === '' || $userId <= 0) return ['ok'=>false, 'message'=>'اطلاعات پرداخت نامعتبر است.'];
 
-    $stmt = $connection->prepare("SELECT `state`, `user_id`, `payid` FROM `pays` WHERE `hash_id` = ? LIMIT 1");
+    $stmt = $connection->prepare("SELECT * FROM `pays` WHERE `hash_id` = ? LIMIT 1");
     if(!$stmt) return ['ok'=>false, 'message'=>'خطای دیتابیس هنگام بررسی پرداخت.'];
     $stmt->bind_param('s', $hashId);
     $stmt->execute();
@@ -8265,6 +8265,22 @@ function v2raystore_cancelPendingPayByUser($hashId, $userId){
     }
 
     $now = time();
+    // A pre-update, unsubmitted split may already have a recorded debit. Refund only
+    // an exact legacy entry while changing its state; a repeated cancel cannot refund twice.
+    $used = (int)($pay['wallet_used'] ?? 0);
+    if($used > 0 && $state === 'pending' && empty($pay['receipt_file_id']) && empty($pay['sent_date'])
+        && (int)$pay['pay_amount_original'] === (int)$pay['price'] + $used){
+        $stmt = $connection->prepare("UPDATE pays p JOIN users u ON u.userid=p.user_id
+            SET u.wallet=u.wallet+?,p.state='cancelled_by_user',p.wallet_used=0,p.wallet_quote=0,
+                p.price=p.pay_amount_original,p.cancelled_date=?
+            WHERE p.id=? AND p.user_id=? AND p.state='pending' AND p.wallet_used=?
+              AND p.pay_amount_original=p.price+? AND COALESCE(p.sent_date,0)=0
+              AND COALESCE(p.receipt_file_id,'')='' AND COALESCE(p.payid,'')=''");
+        $stmt->bind_param('iiiiii',$used,$now,$pay['id'],$userId,$used,$used);
+        $ok = $stmt->execute() && $stmt->affected_rows > 0;
+        $stmt->close();
+        return ['ok'=>$ok,'message'=>$ok ? 'خرید لغو شد و مبلغ کسرشدهٔ قبلی به کیف پول برگشت.' : 'وضعیت پرداخت تغییر کرده است.'];
+    }
     $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'cancelled_by_user', `approval_error` = NULL, `approval_error_date` = ?, `cancelled_date` = ? WHERE `hash_id` = ? AND `user_id` = ? AND `state` IN ('pending','sent') AND COALESCE(`payid`,'') = ''");
     if(!$stmt) return ['ok'=>false, 'message'=>'خطای دیتابیس هنگام لغو پرداخت.'];
     $stmt->bind_param('iisi', $now, $now, $hashId, $userId);
@@ -22291,6 +22307,10 @@ function v2raystore_buildCartToCartReceiptAdminMessage($pay, $stepPrefix = ''){
     $paymentHash = trim((string)($pay['hash_id'] ?? ''));
     if($paymentHash !== '') $lines[] = "🔖 کد پرداخت: <code>" . v2raystore_h($paymentHash) . "</code>";
     $lines[] = "💰 مبلغ: <b>{$price} تومان</b>";
+    if(($quote = (int)($pay['wallet_quote'] ?? 0)) > 0){
+        $lines[] = "💳 مبلغ مورد انتظار روی رسید: <b>" . number_format((int)$pay['price'] - $quote) . " تومان</b>";
+        $lines[] = "👛 سهم کیف پول پس از تأیید موفق: <b>" . number_format($quote) . " تومان</b> (هنوز کسر نشده)";
+    }
     $walletUsed = intval($pay['wallet_used'] ?? 0);
     $originalPrice = intval($pay['pay_amount_original'] ?? 0);
     if($walletUsed > 0){
@@ -22514,7 +22534,7 @@ function v2raystore_processCartToCartReceiptUpload($hashId, $stepPrefix, $fileId
 کد پرداخت: <code>" . v2raystore_h($hashId)
             . "</code>
 کاربر: <code>" . $uid . "</code>
-مبلغ: " . number_format((int)($pay['price'] ?? 0))
+مبلغ کارت‌به‌کارت: " . number_format((int)($pay['price'] ?? 0) - (int)($pay['wallet_quote'] ?? 0))
             . " تومان
 ثبت رسید: " . v2raystore_iranDateTimeText($pay['sent_date']);
     }
@@ -23516,6 +23536,8 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
     }
     if(in_array(($payInfo['state'] ?? ''), ['declined','auto_cancelled','cancelled_by_user'], true)) return $fail('این تمدید قبلاً رد یا لغو شده است.');
 
+    $walletGuard = v2raystore_beginDeferredWallet($payInfo);
+    if(isset($walletGuard['error'])) return $fail($walletGuard['error']);
     $previousState = (string)($payInfo['state'] ?? 'sent');
     $allowed = ['pending','sent','paid_with_wallet','0'];
     if($auto) $allowed[] = 'auto_processing';
@@ -23552,6 +23574,7 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
     $orderId = v2raystore_getRenewOrderIdFromPay($payInfo);
     $now = time();
     $price = intval($payInfo['price'] ?? 0);
+    if(!v2raystore_walletApprovalOwns($hashId)) $price -= (int)($payInfo['wallet_quote'] ?? 0);
 
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ? LIMIT 1");
     if(!$stmt) return $fail('سفارش اصلی پیدا نشد.');
@@ -23743,8 +23766,11 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
 
     $ordersJson = json_encode([$orderId], JSON_UNESCAPED_UNICODE);
     $autoFlag = $auto ? 1 : 0;
-    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'approved', `auto_approved` = ?, `auto_approved_date` = ?, `auto_approved_orders` = ?, `approval_error` = NULL, `approval_error_date` = 0 WHERE `hash_id` = ?");
-    if($stmt){ $stmt->bind_param('iiss', $autoFlag, $now, $ordersJson, $hashId); $stmt->execute(); $stmt->close(); }
+    if(!v2raystore_finishDeferredWallet($payInfo, $autoFlag, $now, $ordersJson)){
+        $approvalLocked = false;
+        v2raystore_holdApprovalForReview($hashId);
+        return $fail('سرویس انجام شد ولی تسویه ثبت نشد؛ پیش از هر اقدام دوباره، سفارش را دستی بررسی کنید.');
+    }
     $approvalLocked = false;
 
     $volumeText = rtrim(rtrim(number_format($volume, 2, '.', ''), '0'), '.');
@@ -23855,6 +23881,8 @@ function v2raystore_approveSentOrderByHash($hashId, $auto = false){
     }
     if(in_array(($payInfo['state'] ?? ''), ['declined','auto_cancelled'], true)) return $fail('این سفارش قبلاً رد یا لغو شده است.');
 
+    $walletGuard = v2raystore_beginDeferredWallet($payInfo);
+    if(isset($walletGuard['error'])) return $fail($walletGuard['error']);
     $lock = v2raystore_lockPayForApproval($hashId, $auto);
     if(empty($lock['ok'])) return $lock;
     $approvalLocked = true;
@@ -23862,6 +23890,7 @@ function v2raystore_approveSentOrderByHash($hashId, $auto = false){
     $uid = intval($payInfo['user_id']);
     $fid = intval($payInfo['plan_id']);
     $price = intval($payInfo['price']);
+    if(!v2raystore_walletApprovalOwns($hashId)) $price -= (int)($payInfo['wallet_quote'] ?? 0);
     $now = time();
     $orderIds = [];
     $remarks = [];
@@ -23911,8 +23940,11 @@ function v2raystore_approveSentOrderByHash($hashId, $auto = false){
             $stmt->close();
         }
         $emptyOrders = json_encode([], JSON_UNESCAPED_UNICODE);
-        $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'approved', `auto_approved` = ?, `auto_approved_date` = ?, `auto_approved_orders` = ?, `approval_error` = NULL, `approval_error_date` = 0 WHERE `hash_id` = ?");
-        if($stmt){ $stmt->bind_param('iiss', $autoFlag, $now, $emptyOrders, $hashId); $stmt->execute(); $stmt->close(); }
+        if(!v2raystore_finishDeferredWallet($payInfo, $autoFlag, $now, $emptyOrders)){
+            $approvalLocked = false;
+            v2raystore_holdApprovalForReview($hashId);
+            return $fail('سرویس انجام شد ولی تسویه ثبت نشد؛ پیش از هر اقدام دوباره، سفارش را دستی بررسی کنید.');
+        }
         $approvalLocked = false;
         $legacyExpire = time() + (intval($days) * 86400);
         $legacyOrderForLive = ['server_id'=>$server_id, 'inbound_id'=>$renewInbound, 'uuid'=>$uuid, 'remark'=>$remark, 'expire_date'=>$legacyExpire];
@@ -24121,8 +24153,11 @@ function v2raystore_approveSentOrderByHash($hashId, $auto = false){
     }
 
     $ordersJson = json_encode($orderIds, JSON_UNESCAPED_UNICODE);
-    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'approved', `auto_approved` = ?, `auto_approved_date` = ?, `auto_approved_orders` = ?, `approval_error` = NULL, `approval_error_date` = 0 WHERE `hash_id` = ?");
-    if($stmt){ $stmt->bind_param('iiss', $autoFlag, $now, $ordersJson, $hashId); $stmt->execute(); $stmt->close(); }
+    if(!v2raystore_finishDeferredWallet($payInfo, $autoFlag, $now, $ordersJson)){
+        $approvalLocked = false;
+        v2raystore_holdApprovalForReview($hashId);
+        return $fail('سرویس انجام شد ولی تسویه ثبت نشد؛ پیش از هر اقدام دوباره، سفارش را دستی بررسی کنید.');
+    }
     $approvalLocked = false;
 
     // برای هر سرویس ساخته‌شده، جایزه فقط یک بار و بعد از ثبت موفق سفارش اعمال می‌شود.
@@ -24208,6 +24243,8 @@ function v2raystore_approveIncreaseVolumePayByHash($hashId, $auto = false){
     }
     if(in_array(($payInfo['state'] ?? ''), ['declined','auto_cancelled'], true)) return $fail('این سفارش قبلاً رد یا لغو شده است.');
 
+    $walletGuard = v2raystore_beginDeferredWallet($payInfo);
+    if(isset($walletGuard['error'])) return $fail($walletGuard['error']);
     $lock = v2raystore_lockPayForApproval($hashId, $auto);
     if(empty($lock['ok'])) return $lock;
     $approvalLocked = true;
@@ -24217,6 +24254,7 @@ function v2raystore_approveIncreaseVolumePayByHash($hashId, $auto = false){
     $planId = intval($increaseInfo[2]);
     $now = time();
     $price = intval($payInfo['price'] ?? 0);
+    if(!v2raystore_walletApprovalOwns($hashId)) $price -= (int)($payInfo['wallet_quote'] ?? 0);
 
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ? LIMIT 1");
     if(!$stmt) return $fail('سفارش اصلی پیدا نشد.');
@@ -24272,8 +24310,11 @@ function v2raystore_approveIncreaseVolumePayByHash($hashId, $auto = false){
 
     $ordersJson = json_encode([$orderId], JSON_UNESCAPED_UNICODE);
     $autoFlag = $auto ? 1 : 0;
-    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'approved', `auto_approved` = ?, `auto_approved_date` = ?, `auto_approved_orders` = ?, `approval_error` = NULL, `approval_error_date` = 0 WHERE `hash_id` = ?");
-    if($stmt){ $stmt->bind_param('iiss', $autoFlag, $now, $ordersJson, $hashId); $stmt->execute(); $stmt->close(); }
+    if(!v2raystore_finishDeferredWallet($payInfo, $autoFlag, $now, $ordersJson)){
+        $approvalLocked = false;
+        v2raystore_holdApprovalForReview($hashId);
+        return $fail('سرویس انجام شد ولی تسویه ثبت نشد؛ پیش از هر اقدام دوباره، سفارش را دستی بررسی کنید.');
+    }
     $approvalLocked = false;
     v2hist_record($hashId,$orderInfo,$historyBefore,$volume,0,'add');
 
@@ -24385,6 +24426,8 @@ function v2raystore_approveIncreaseDayPayByHash($hashId, $auto = false){
     if(($payInfo['state'] ?? '') == 'approved') return ['ok'=>true, 'message'=>'این افزایش زمان قبلاً تأیید شده است.', 'order_ids'=>[intval($increaseInfo[1])], 'user_id'=>intval($payInfo['user_id'] ?? 0), 'price'=>intval($payInfo['price'] ?? 0), 'already'=>true, 'type'=>'INCREASE_DAY'];
     if(in_array(($payInfo['state'] ?? ''), ['declined','auto_cancelled'], true)) return $fail('این سفارش قبلاً رد یا لغو شده است.');
 
+    $walletGuard = v2raystore_beginDeferredWallet($payInfo);
+    if(isset($walletGuard['error'])) return $fail($walletGuard['error']);
     $lock = v2raystore_lockPayForApproval($hashId, $auto);
     if(empty($lock['ok'])) return $lock;
     $approvalLocked = true;
@@ -24393,6 +24436,7 @@ function v2raystore_approveIncreaseDayPayByHash($hashId, $auto = false){
     $planId = intval($increaseInfo[2]);
     $uid = intval($payInfo['user_id'] ?? 0);
     $price = intval($payInfo['price'] ?? 0);
+    if(!v2raystore_walletApprovalOwns($hashId)) $price -= (int)($payInfo['wallet_quote'] ?? 0);
 
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ? LIMIT 1");
     if(!$stmt) return $fail('سفارش اصلی پیدا نشد.');
@@ -24452,8 +24496,11 @@ function v2raystore_approveIncreaseDayPayByHash($hashId, $auto = false){
 
     $ordersJson = json_encode([$orderId], JSON_UNESCAPED_UNICODE);
     $autoFlag = $auto ? 1 : 0;
-    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'approved', `auto_approved` = ?, `auto_approved_date` = ?, `auto_approved_orders` = ?, `approval_error` = NULL, `approval_error_date` = 0 WHERE `hash_id` = ?");
-    if($stmt){ $stmt->bind_param('iiss', $autoFlag, $now, $ordersJson, $hashId); $stmt->execute(); $stmt->close(); }
+    if(!v2raystore_finishDeferredWallet($payInfo, $autoFlag, $now, $ordersJson)){
+        $approvalLocked = false;
+        v2raystore_holdApprovalForReview($hashId);
+        return $fail('سرویس انجام شد ولی تسویه ثبت نشد؛ پیش از هر اقدام دوباره، سفارش را دستی بررسی کنید.');
+    }
     $approvalLocked = false;
     v2hist_record($hashId,$orderInfo,$historyBefore,0,$days,'add');
 

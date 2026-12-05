@@ -430,7 +430,7 @@ if(preg_match('/^cancelPendingPay(.+)$/', $data ?? '', $storeCancelPayMatch)){
 }
 
 // Leave receipt-entry mode before the normal command/menu handlers run.
-// Do not cancel or modify the pending payment itself.
+// A plain /start cancels this checkout and finishes navigation in this update.
 if(isset($update->message) && v2raystore_isCartToCartReceiptStep($userInfo['step'] ?? '', $storeReceiptControlMatch)){
     $storeReceiptKind = v2raystore_receiptMessageKind($update->message, $buttonValues ?? []);
     if($storeReceiptKind === 'control'){
@@ -441,6 +441,10 @@ if(isset($update->message) && v2raystore_isCartToCartReceiptStep($userInfo['step
         setUser('', 'temp');
         $userInfo['step'] = 'none';
         $userInfo['temp'] = '';
+        if(preg_match('~^/start(?:@[A-Za-z0-9_]+)?$~i', trim((string)($update->message->text ?? '')))){
+            sendMessage($mainValues['reached_main_menu'], getMainKeys());
+            exit();
+        }
     }elseif($storeReceiptKind === 'other'){
         v2raystore_sendReceiptPhotoOnlyNotice($storeReceiptControlMatch[2] ?? '');
         exit();
