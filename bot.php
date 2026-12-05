@@ -13163,8 +13163,9 @@ if(preg_match('/^updateAllUserConfigs(\d+)_(\d+)/', $data, $match) && ($from_id 
     exit();
 }
 
-if(preg_match('/changAccountConnectionLink(\d+)/', $data,$match)){
-    alert($mainValues['please_wait_message']);
+if(preg_match('/^changAccountConnectionLink(\d+)$/D', $data,$match)){
+    require_once __DIR__.'/settings/rotateLinks.php';
+    if (($botState['renewConfigLinkState'] ?? 'off') !== 'on') { alert('این گزینه غیرفعال است.', true); exit; }
     $oid = intval($match[1]);
 
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id`=? LIMIT 1");
@@ -13184,21 +13185,36 @@ if(preg_match('/changAccountConnectionLink(\d+)/', $data,$match)){
         exit();
     }
 
-    $result = farid_renewAccountConnectionLinks($order);
+    $lock = 'rotate_order_'.$oid;
+    $q = $connection->prepare('SELECT GET_LOCK(?,0) AS got');
+    $q->bind_param('s',$lock); $q->execute();
+    $got = $q->get_result()->fetch_assoc()['got'] ?? 0; $q->close();
+    if (!$got) { alert('تعویض لینک همین سرویس در حال انجام است.',true); exit; }
+    // A shutdown handler also releases the lock on early error responses.
+    register_shutdown_function(static function() use ($connection,$lock) {
+        try { $s=$connection->prepare('SELECT RELEASE_LOCK(?)'); $s->bind_param('s',$lock); $s->execute(); $s->close(); } catch(Throwable $e) {}
+    });
+    $fresh=$connection->prepare('SELECT * FROM orders_list WHERE id=? AND userid=? AND uuid=? AND status=1 LIMIT 1');
+    $fresh->bind_param('iis',$oid,$ownerId,$order['uuid']); $fresh->execute();
+    $order=$fresh->get_result()->fetch_assoc(); $fresh->close();
+    if (!$order) { alert('وضعیت سرویس تغییر کرده؛ جزئیات را دوباره باز کنید.',true); exit; }
+    alert($mainValues['please_wait_message']);
+    try { $result = farid_renewAccountConnectionLinks($order); }
+    catch (RuntimeException $e) { $result=['ok'=>false,'message'=>($e instanceof mysqli_sql_exception ? 'ثبت تغییرات در دیتابیس کامل نشد.' : $e->getMessage())]; }
     if(empty($result['ok'])){
         $errorMsg = $result['message'] ?? "خطا در قطع دسترسی و ساخت لینک جدید";
         if(is_array($errorMsg) || is_object($errorMsg)) $errorMsg = json_encode($errorMsg, JSON_UNESCAPED_UNICODE);
-        alert("⛔️ " . strval($errorMsg), true);
+        sendMessage("⛔️ " . strval($errorMsg), null, null, $from_id);
         exit();
     }
 
     $remark = $result['remark'] ?? ($order['remark'] ?? "-");
     $links = $result['links'] ?? [];
 
-    // ارسال لینک جدید در پیام تازه؛ مثل بخش آپدیت، پیام جزئیات فقط به‌روزرسانی می‌شود.
-    if($ownerId > 0){
-        farid_sendUpdatedConfigToUser($ownerId, $remark, $links, "", "🔐 لینک جدید سرویس شما ساخته شد");
-    }
+    $opts = v2raystore_getAgentDeliveryLinkOptionsForOrder($order);
+    $sub = $opts['sub'] ? $result['sub'] : '';
+    $sent = v2rotateNotify($ownerId, $remark, $opts['config'] ? $links : [], $sub);
+    if (!$sent) sendMessage('لینک تغییر کرد ولی ارسال به مشتری کامل نشد. لینک تازه در جزئیات سرویس قابل دریافت است.',null,null,$from_id);
 
     if($ownerId == $from_id){
         $keys = getOrderDetailKeys($from_id, $oid);
@@ -13217,7 +13233,7 @@ if(preg_match('/changAccountConnectionLink(\d+)/', $data,$match)){
     if($keys != null){
         editText($message_id, $keys['msg'], $keys['keyboard'], "HTML");
     }
-    alert("✅ دسترسی قبلی قطع شد و لینک جدید در پیام جداگانه ارسال شد.");
+
     exit();
 }
 if(preg_match('/changeAccProtocol(\d+)_(\d+)_(.*)/', $data,$match)){
@@ -18822,7 +18838,9 @@ function farid_renewAccountConnectionLinks($order){
     $newToken = RandomString(30);
     $vraylink = null;
 
-    if($serverType == "marzban"){
+    if ($serverType === 'sanaei_new') {
+        [$newUuid,$newToken,$vraylink] = v2rotateCentral($order,$server_info);
+    }elseif($serverType == "marzban"){
         if(!function_exists('renewMarzbanUUID')){
             return ['ok'=>false, 'message'=>'تابع ساخت لینک جدید مرزبان در دسترس نیست.'];
         }
@@ -18835,14 +18853,14 @@ function farid_renewAccountConnectionLinks($order){
         }
         if(isset($res->links) && !empty($res->links)){
             $vraylink = $res->links;
-        }elseif(isset($res->subscription_url) && !empty($res->subscription_url)){
-            $vraylink = [$res->subscription_url];
         }
-        if($vraylink == null){
+        if($vraylink == null && !v2raystore_isSubOnlyOrder($order)){
             return ['ok'=>false, 'message'=>'لینک جدید از مرزبان دریافت نشد.'];
         }
         if(isset($res->subscription_url) && !empty($res->subscription_url)){
-            $newUuid = $newToken = str_replace('/sub/', '', $res->subscription_url);
+            $uri=(string)$res->subscription_url;
+            $newToken=preg_match('~^https?://~i',$uri) ? $uri : rtrim($server_info['panel_url'],'/').'/'.ltrim($uri,'/');
+            $newUuid=rawurldecode(basename(parse_url($newToken,PHP_URL_PATH)));
         }
     }else{
         $json = getJson($server_id);
@@ -18856,58 +18874,39 @@ function farid_renewAccountConnectionLinks($order){
         $netType = null;
         $found = false;
 
-        if($inboundId == 0){
-            foreach($response as $row){
-                $settings = json_decode($row->settings ?? '{}', true);
-                $clients = $settings['clients'] ?? [];
-                foreach($clients as $client){
-                    $cid = $client['id'] ?? null;
-                    $pwd = $client['password'] ?? null;
-                    if(($cid !== null && $cid == $uuid) || ($pwd !== null && $pwd == $uuid)){
-                        $port = $row->port ?? null;
-                        $protocol = $row->protocol ?? null;
-                        $stream = json_decode($row->streamSettings ?? '{}');
-                        $netType = $stream->network ?? null;
-                        $found = true;
-                        break 2;
-                    }
-                }
+        $matches=[];
+        foreach ($response as $candidate) {
+            if ($inboundId && (int)$candidate->id !== $inboundId) continue;
+            $settings=json_decode($candidate->settings ?? '{}',true);
+            foreach (($settings['clients'] ?? []) as $c) {
+                if ($uuid !== '' && $uuid !== '0' && in_array($uuid,[$c['id'] ?? null,$c['password'] ?? null],true)) $matches[]=[$candidate,$c];
             }
-            if(!$found){
-                return ['ok'=>false, 'message'=>'کانفیگ روی پنل پیدا نشد.'];
-            }
-            $update_response = renewInboundUuid($server_id, $uuid);
-        }else{
-            foreach($response as $row){
-                if(isset($row->id) && intval($row->id) == $inboundId){
-                    $settings = json_decode($row->settings ?? '{}', true);
-                    $clients = $settings['clients'] ?? [];
-                    foreach($clients as $client){
-                        $cid = $client['id'] ?? null;
-                        $pwd = $client['password'] ?? null;
-                        if(($cid !== null && $cid == $uuid) || ($pwd !== null && $pwd == $uuid)){
-                            $found = true;
-                            break;
-                        }
-                    }
-                    $port = $row->port ?? null;
-                    $protocol = $row->protocol ?? null;
-                    $stream = json_decode($row->streamSettings ?? '{}');
-                    $netType = $stream->network ?? null;
-                    break;
-                }
-            }
-            if(!$found){
-                return ['ok'=>false, 'message'=>'کلاینت کانفیگ روی این اینباند پیدا نشد.'];
-            }
-            $update_response = renewClientUuid($server_id, $inboundId, $uuid);
         }
+        if (count($matches)!==1) return ['ok'=>false,'message'=>'کلاینت یکتا روی اینباند سرویس پیدا نشد.'];
+        [$row,$client]=$matches[0];
+        $inboundId=(int)$row->id;
+        $protocol=$row->protocol;
+        $port=$row->port;
+        $netType=json_decode($row->streamSettings ?? '{}')->network ?? 'tcp';
+        $newToken=bin2hex(random_bytes(8));
+        $newUuid=$protocol==='shadowsocks' ? v2raystore_shadowsocksClientPasswordForInbound($row)
+            : ($protocol==='trojan' ? bin2hex(random_bytes(24)) : generateUID());
+        if (!v2raystore_isSupportedInboundProtocol($protocol)) return ['ok'=>false,'message'=>'پروتکل برای تعویض لینک پشتیبانی نمی‌شود.'];
+        $prior=in_array($protocol,['trojan','shadowsocks'],true) ? ($client['password'] ?? '') : ($client['id'] ?? '');
+        $vraylink=v2rotateLegacyLinks($order['link'],$prior,$newUuid,$protocol);
+        if (!$vraylink && $protocol!=='shadowsocks') {
+            $live=getConnectionLink($server_id,$prior,$protocol,$remark,$port,$netType,$inboundId,$rahgozar,$customPath,$customPort,$customSni,$customDomain);
+            $vraylink=v2rotateLegacyLinks($live,$prior,$newUuid,$protocol);
+        }
+        if (!$vraylink) return ['ok'=>false,'message'=>'لینک فعلی قابل تأیید نیست؛ تغییری اعمال نشد.'];
+        $update_response=renewClientUuid($server_id,$inboundId,$uuid,$newUuid,$newToken);
+        if (!v2raystore_isPanelSubscriptionServer($serverType)) $newToken=bin2hex(random_bytes(15));
 
         if(is_array($update_response)) $update_response = (object)$update_response;
         if(!is_object($update_response)){
             return ['ok'=>false, 'message'=>'پاسخ پنل بعد از تغییر UUID نامعتبر بود.'];
         }
-        if(isset($update_response->success) && $update_response->success === false){
+        if(empty($update_response->success)){
             $msg = $update_response->msg ?? $update_response->message ?? 'پنل تغییر UUID را قبول نکرد.';
             return ['ok'=>false, 'message'=>$msg];
         }
@@ -18916,11 +18915,7 @@ function farid_renewAccountConnectionLinks($order){
         }
         $newUuid = $update_response->newUuid;
 
-        if(!$protocol || !$port || !$netType){
-            return ['ok'=>false, 'message'=>'اطلاعات لازم برای ساخت لینک جدید کامل نیست.'];
-        }
 
-        $vraylink = getConnectionLink($server_id, $newUuid, $protocol, $remark, $port, $netType, $inboundId, $rahgozar, $customPath, $customPort, $customSni, $customDomain);
     }
 
     if(function_exists('v2raystore_normalizeConfigLinksArray')){
@@ -18933,7 +18928,7 @@ function farid_renewAccountConnectionLinks($order){
         $normalizedLinks = array_values(array_filter(array_map('strval', $normalizedLinks)));
     }
 
-    if(empty($normalizedLinks)){
+    if(empty($normalizedLinks) && !($serverType==='marzban' && v2raystore_isSubOnlyOrder($order))){
         return ['ok'=>false, 'message'=>'لینک جدید ساخته نشد.'];
     }
 
@@ -18950,7 +18945,15 @@ function farid_renewAccountConnectionLinks($order){
         return ['ok'=>false, 'message'=>'لینک جدید ساخته شد ولی در دیتابیس ذخیره نشد.'];
     }
 
+    $order['uuid']=$newUuid;
+    $order['token']=$newToken;
+    $opts=v2raystore_getAgentDeliveryLinkOptionsForOrder($order);
+    $sub=$opts['sub'] ? v2raystore_orderCurrentSubLink($order) : '';
+    if ($opts['sub'] && (!$sub || (v2raystore_isPanelSubscriptionServer($serverType) && strpos($sub,$newToken)===false)))
+        return ['ok'=>false,'message'=>'دسترسی تغییر کرد ولی نشانی ساب تازه تأیید نشد؛ دامنهٔ ساب سرور را بررسی کنید.'];
+    if ($serverType==='sanaei_new') v2raystore_setSettingValue('ROTATE_LINK_'.$oid,'');
     return [
+        'sub'=>$sub,
         'ok' => true,
         'order_id' => $oid,
         'user_id' => $ownerId,

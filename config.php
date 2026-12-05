@@ -15128,7 +15128,7 @@ function changeClientState($server_id, $inbound_id, $uuid){
     return $response;
 
 }
-function renewClientUuid($server_id, $inbound_id, $uuid){
+function renewClientUuid($server_id, $inbound_id, $uuid, $newUuid = null, $newSubId = null){
     global $connection;
     $stmt = $connection->prepare("SELECT * FROM server_config WHERE id=?");
     $stmt->bind_param("i", $server_id);
@@ -15149,21 +15149,21 @@ function renewClientUuid($server_id, $inbound_id, $uuid){
             $clients = $settings['clients'];
             
             foreach($clients as $key => $client){
-                if($client['id'] == $uuid || $client['password'] == $uuid){
+                if(($client['id'] ?? null) === $uuid || ($client['password'] ?? null) === $uuid){
                     $protocol = $row->protocol;
                     $client_key = $key;
                     $email = $client['email'];
-                    break;
+                    break 2;
                 }
             }
         }
     }
     if($client_key == -1) return null;
     
-    $newUuid = generateRandomString(42,$protocol); 
-    if($protocol == "trojan") $settings['clients'][$client_key]['password'] = $newUuid;
+    $newUuid = $newUuid ?? generateRandomString(42,$protocol);
+    if(in_array($protocol,["trojan","shadowsocks"],true)) $settings['clients'][$client_key]['password'] = $newUuid;
     else $settings['clients'][$client_key]['id'] = $newUuid;
-    if(!isset($settings['clients'][$client_key]['subId']) && ($serverType == "sanaei" || $serverType == "sanaei_new" || $serverType == "alireza")) $settings['clients'][$client_key]['subId'] = RandomString(16);
+    if(($serverType == "sanaei" || $serverType == "sanaei_new" || $serverType == "alireza")) $settings['clients'][$client_key]['subId'] = $newSubId ?? bin2hex(random_bytes(8));
     if(!isset($settings['clients'][$client_key]['enable']) && ($serverType == "sanaei" || $serverType == "sanaei_new" || $serverType == "alireza")) $settings['clients'][$client_key]['enable'] = true;
 
     if($serverType == "sanaei_new" && isset($settings['clients'][$client_key]) && is_array($settings['clients'][$client_key])){
@@ -15172,8 +15172,8 @@ function renewClientUuid($server_id, $inbound_id, $uuid){
     $editedClient = $settings['clients'][$client_key];
     $settings['clients'] = array_values($settings['clients']);
     $settings = json_encode($settings,488);
-    $dataArr = array('up' => $row->up,'down' => $row->down,'total' => $row->total,'remark' => $row->remark,'enable' => 'true',
-        'expiryTime' => $row->expiryTime, 'listen' => '','port' => $row->port,'protocol' => $row->protocol,'settings' => $settings,
+    $dataArr = array('up' => $row->up,'down' => $row->down,'total' => $row->total,'remark' => $row->remark,'enable' => ($row->enable?'true':'false'),
+        'expiryTime' => $row->expiryTime, 'listen' => ($row->listen ?? ''),'port' => $row->port,'protocol' => $row->protocol,'settings' => $settings,
         'streamSettings' => $row->streamSettings, 'sniffing' => $row->sniffing);
 
     $serverName = $server_info['username'];
@@ -15231,8 +15231,8 @@ function renewClientUuid($server_id, $inbound_id, $uuid){
             "settings" => $newSetting
             );
             
-        if($serverType == "sanaei") $url = "$panel_url/panel/inbound/updateClient/" . rawurlencode($uuid);
-        else $url = "$panel_url/xui/inbound/updateClient/" . rawurlencode($uuid);
+        if($serverType == "sanaei") $url = "$panel_url/panel/inbound/updateClient/" . rawurlencode($protocol === "shadowsocks" ? $email : $uuid);
+        else $url = "$panel_url/xui/inbound/updateClient/" . rawurlencode($protocol === "shadowsocks" ? $email : $uuid);
         
         curl_setopt_array($curl, array(
             CURLOPT_URL => $url,
@@ -18106,7 +18106,7 @@ function renewMarzbanUUID($server_id,$remark){
     $panel_url = $server_info['panel_url'];
     $token = getMarzbanToken($server_id);
     if(isset($token->detail)){return (object) ['success'=>false, 'msg'=>$token->detail];}
-    $panel_url .= '/api/user/' . $remark .'/revoke_sub';
+    $panel_url .= '/api/user/' . rawurlencode($remark) .'/revoke_sub';
 
     $curl = curl_init();
     v2raystore_applyCurlTimeouts($curl, 5, 15);
@@ -18119,12 +18119,14 @@ function renewMarzbanUUID($server_id,$remark){
     ));
 
     $response = json_decode(curl_exec($curl));
+    $status = curl_getinfo($curl,CURLINFO_RESPONSE_CODE);
     curl_close($curl);
+    if ($status < 200 || $status >= 300 || !is_object($response)) return (object)['success'=>false,'msg'=>'مرزبان تعویض دسترسی را تأیید نکرد.'];
     if(isset($response->detail)){
 		$detail = $response->detail;
         return (object) ['success'=>false, 'msg' => is_object($detail)?implode("-", (array) $detail):$detail];
     }
-    $response = getMarzbanUserInfo($server_id, $remark);
+    if (empty($response->subscription_url)) return (object)['success'=>false,'msg'=>'ساب جدید از مرزبان دریافت نشد.'];
     return $response;
 }
 
