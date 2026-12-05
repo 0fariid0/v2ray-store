@@ -63,6 +63,7 @@ function v2raystore_pro_ensure_schema(){
     $done = true;
     v2raystore_pro_add_column_if_missing('users', 'last_join_state', "varchar(20) DEFAULT NULL");
     v2raystore_pro_add_column_if_missing('users', 'last_channel_leave_notice', "int(11) NOT NULL DEFAULT 0");
+    v2raystore_pro_add_column_if_missing('pays', 'wallet_quote', "int(11) NOT NULL DEFAULT 0");
     v2raystore_pro_add_column_if_missing('pays', 'wallet_used', "int(11) NOT NULL DEFAULT 0");
     v2raystore_pro_add_column_if_missing('pays', 'pay_amount_original', "int(11) NOT NULL DEFAULT 0");
     v2raystore_pro_add_column_if_missing('pays', 'cart_random_amount', "int(11) NOT NULL DEFAULT 0");
@@ -684,25 +685,30 @@ function v2raystore_pro_prepare_cart_to_cart_pay($hashId){
     if((string)($pay['type'] ?? '') === 'INCREASE_WALLET') return '';
     $lines = [];
     $currentPrice = intval($pay['price'] ?? 0);
-    $wallet = intval($userInfo['wallet'] ?? 0);
-    $groupWalletAllowed = v2seg_group($uid)==='legacy' || !empty(v2seg_settings()['wallet']);
-    if($groupWalletAllowed && $currentPrice > 0 && $wallet > 0 && $wallet < $currentPrice && intval($pay['wallet_used'] ?? 0) <= 0){
-        $original = intval($pay['pay_amount_original'] ?? 0);
-        if($original <= 0) $original = $currentPrice;
-        $newPrice = $currentPrice - $wallet;
-        $stmt = @$connection->prepare("UPDATE `users` SET `wallet` = `wallet` - ? WHERE `userid`=? AND `wallet` >= ?");
-        if($stmt){
-            $stmt->bind_param('iii', $wallet, $uid, $wallet);
-            $stmt->execute();
-            $affected = $stmt->affected_rows;
-            $stmt->close();
-            if($affected > 0){
-                $stmt = $connection->prepare("UPDATE `pays` SET `price`=?, `wallet_used`=`wallet_used`+?, `pay_amount_original`=? WHERE `hash_id`=? AND `user_id`=?");
-                if($stmt){ $stmt->bind_param('iiisi', $newPrice, $wallet, $original, $hashId, $uid); $stmt->execute(); $stmt->close(); }
-                $currentPrice = $newPrice;
-                $lines[] = "✅ از کیف پول شما <b>" . number_format($wallet) . "</b> تومان کسر شد؛ باقی‌مانده برای کارت‌به‌کارت: <b>" . number_format($newPrice) . "</b> تومان";
-            }
-        }
+    $quote = (int)($pay['wallet_quote'] ?? 0);
+    $legacy = (int)($pay['wallet_used'] ?? 0);
+    if($legacy > 0){
+        return "\n\n👛 سهم کیف پول این سفارش قبلاً کسر شده: <b>" . number_format($legacy)
+            . "</b> تومان. مبلغ کارت‌به‌کارت: <b>" . number_format($currentPrice) . "</b> تومان.";
+    }
+    if($quote === 0 && v2raystore_isWalletOpenForCurrentUser()
+        && (v2seg_group($uid)==='legacy' || !empty(v2seg_settings()['wallet']))){
+        // Quote only. Keep the full price for other payment methods; never touch users.wallet here.
+        $stmt = $connection->prepare("UPDATE pays p JOIN users u ON u.userid=p.user_id
+            SET p.wallet_quote=u.wallet, p.pay_amount_original=p.price
+            WHERE p.id=? AND p.user_id=? AND p.state='pending' AND p.wallet_quote=0
+            AND p.wallet_used=0 AND p.pay_amount_original=0 AND COALESCE(p.payid,'')=''
+            AND u.wallet>0 AND u.wallet<p.price");
+        $stmt->bind_param('ii', $pay['id'], $uid);
+        $stmt->execute();
+        $stmt->close();
+        $row = v2raystore_getPayByHash($hashId);
+        $quote = (int)($row['wallet_quote'] ?? 0);
+    }
+    if($quote > 0){
+        return "\n\n👛 سهم کیف پول: <b>" . number_format($quote) . "</b> تومان (هنوز کسر نشده)."
+            . "\n💳 مبلغ کارت‌به‌کارت: <b>" . number_format($currentPrice - $quote)
+            . "</b> تومان. سهم کیف پول فقط بعد از تأیید رسید و انجام موفق سفارش کسر می‌شود.";
     }
     if(v2seg_group($uid)==='legacy' && v2raystore_pro_setting('CART_TO_CART_RANDOM_PRICE_STATE', 'off') === 'on'){
         $stmt = @$connection->prepare("SELECT `price`, `pay_amount_original` FROM `pays` WHERE `hash_id`=? AND `user_id`=? LIMIT 1");
