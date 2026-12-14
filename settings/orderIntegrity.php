@@ -170,7 +170,7 @@ function v2raystore_parseWalletTopUp($input){
 }
 
 function v2raystore_marzbanWriteResult($body, $httpStatus){
-    if($body === false || $httpStatus === 0) return null;
+    if($body === false || $httpStatus === 0 || $httpStatus === 408 || $httpStatus >= 500) return null;
     $json = json_decode((string)$body);
     if($httpStatus < 200 || $httpStatus >= 300 || (is_object($json) && isset($json->detail))){
         // Don't stringify objects/arrays or expose raw response bodies.
@@ -241,7 +241,7 @@ function v2raystore_finishDeferredWallet($pay, $auto, $now, $orders){
     $id = (int)$pay['id'];
     $uid = (int)$pay['user_id'];
     if(!$fullWallet && $quote === 0){
-        $stmt = $connection->prepare("UPDATE pays SET state='approved',auto_approved=?,auto_approved_date=?,
+        $stmt = $connection->prepare("UPDATE pays SET state='approved',delivery_due=UNIX_TIMESTAMP()+180,auto_approved=?,auto_approved_date=?,
             auto_approved_orders=?,approval_error=NULL,approval_error_date=0 WHERE id=? AND state=? AND wallet_quote=0");
         $stmt->bind_param('iisis',$auto,$now,$orders,$id,$state);
     }else{
@@ -249,7 +249,7 @@ function v2raystore_finishDeferredWallet($pay, $auto, $now, $orders){
         $cash = $fullWallet ? $total : $total-$due;
         $used = $fullWallet ? (int)($pay['wallet_used'] ?? 0) : $quote;
         $stmt = $connection->prepare("UPDATE pays p JOIN users u ON u.userid=p.user_id
-            SET u.wallet=u.wallet-?,p.price=?,p.wallet_used=?,p.wallet_quote=0,p.state='approved',
+            SET u.wallet=u.wallet-?,p.price=?,p.wallet_used=?,p.wallet_quote=0,p.state='approved',p.delivery_due=UNIX_TIMESTAMP()+180,
             p.auto_approved=?,p.auto_approved_date=?,p.auto_approved_orders=?,p.approval_error=NULL,p.approval_error_date=0
             WHERE p.id=? AND p.user_id=? AND p.state=? AND p.wallet_quote=? AND p.price=?
               AND u.wallet>=? AND (?=1 OR COALESCE(p.receipt_file_id,'')<>'')");
