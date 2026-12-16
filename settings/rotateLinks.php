@@ -6,7 +6,7 @@ function v2rotateCentral($order, $server) {
     $old = (string)$order['uuid'];
     $key = 'ROTATE_LINK_' . $oid;
     $pending = json_decode(v2raystore_getSettingValue($key, ''), true);
-    if (!is_array($pending) || ($pending['old'] ?? null) !== $old || ($pending['sid'] ?? null) !== $sid) {
+    if (!is_array($pending) || !in_array($old,[$pending['old']??null,$pending['uuid']??null],true) || ($pending['sid'] ?? null) !== $sid) {
         $identity = v2id_resolve($sid, $old, $order['remark'], null, $server);
         if (!$identity) throw new RuntimeException('هویت کلاینت روی پنل مشخص نشد.');
         $email = $identity['email'];
@@ -37,6 +37,17 @@ function v2rotateCentral($order, $server) {
         $pending = ['sid'=>$sid,'old'=>$old,'email'=>$email,'prev'=>v2id_values($client,true),
             'expected'=>array_values(array_unique($expected)), 'uuid'=>generateUID(),'password'=>$sizes ? base64_encode(random_bytes(array_key_first($sizes))) : bin2hex(random_bytes(24)),
             'subId'=>bin2hex(random_bytes(8))];
+        $oldLinks=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/links/'.rawurlencode($email),'GET');
+        if(empty($oldLinks['success']) || !is_array($oldLinks['obj']??null) || !$oldLinks['obj'])
+            throw new RuntimeException('لینک‌های قبلی برای بررسی کامل دریافت نشد.');
+        $pending['expectedLinks']=[];
+        foreach($oldLinks['obj'] as $url){
+            $scheme=strtolower(strtok($url,':'));
+            $k=in_array($scheme,['vless','vmess'],true)?'uuid':'password';
+            $next=v2rotateUri($url,(string)($client[$k]??''),$pending[$k]);
+            if($next===null)throw new RuntimeException('یکی از لینک‌های قبلی قابل اعتبارسنجی نیست.');
+            $pending['expectedLinks'][]=hash('sha256',$next);
+        }
         if (!v2raystore_setSettingValue($key,json_encode($pending)))
             throw new RuntimeException('اطلاعات لازم برای ادامهٔ امن تعویض ذخیره نشد.');
     }
@@ -73,14 +84,15 @@ function v2rotateCentral($order, $server) {
         v2raystore_setSettingValue($key,json_encode($pending));
     }
     $links = v2raystore_sanaeiNewClientLinksFromPanel($sid,$email,$pending['uuid']);
-    $seen=[];
+    $seen=[];$actual=[];
     foreach ($links as $url) {
         $scheme=strtolower(strtok($url,':'));
         $secret=in_array($scheme,['vless','vmess'],true) ? $pending['uuid'] : $pending['password'];
         if (v2rotateUri($url,$secret,$secret)===null) throw new RuntimeException('لینک برگشتی پنل با شناسهٔ جدید مطابقت ندارد؛ دوباره تلاش کنید.');
         $seen[]=$scheme;
+        $actual[]=hash('sha256',v2rotateUri($url,$secret,$secret));
     }
-    if (!$links || array_diff($pending['expected'],$seen)) throw new RuntimeException('لینک‌های جدید هنوز از پنل دریافت نشد؛ با همین دکمه ادامه دهید.');
+    if (!$links || (!empty($pending['expectedLinks']) ? array_diff($pending['expectedLinks'],$actual) : array_diff($pending['expected'],$seen))) throw new RuntimeException('لینک‌های جدید هنوز از پنل دریافت نشد؛ با همین دکمه ادامه دهید.');
     return [$pending['uuid'],$pending['subId'],$links];
 }
 

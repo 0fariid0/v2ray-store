@@ -107,7 +107,7 @@ function v2cfg_write($order,$server,$live,$target){
 }
 function v2cfg_setPower($orderId,$actorId,$target){
     global $connection,$dbName;
-    $locked=false;$lock='v2cfg:'.substr(hash('sha256',(string)($dbName??'')),0,12).':'.(int)$orderId;
+    $locked=false;$lock='rotate_order_'.(int)$orderId;
     try{
         $order=v2cfg_one('SELECT * FROM orders_list WHERE id=? LIMIT 1',$orderId);
         if(!v2cfg_authorized($order,$actorId))return ['ok'=>false,'message'=>'اجازهٔ تغییر وضعیت این کانفیگ را ندارید.'];

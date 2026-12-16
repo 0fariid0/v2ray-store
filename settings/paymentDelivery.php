@@ -30,6 +30,7 @@ function v2storeDrainPayments(){
         $rows=$connection->query("SELECT hash_id FROM pays WHERE delivery_due BETWEEN 1 AND UNIX_TIMESTAMP() AND state='approved' ORDER BY delivery_due,id LIMIT 8");
         while($row=$rows->fetch_assoc()) v2storeDeliverPayment($row['hash_id']);
     }catch(Throwable $e){ error_log('Payment delivery queue unavailable: '.$e->getCode()); }
+    try{v2safeDrainRotations();}catch(Throwable $e){error_log('Rotation delivery unavailable');}
 }
 
 function v2storeDeliverPayment($hash,$result=null){
@@ -49,7 +50,7 @@ function v2storeDeliverPayment($hash,$result=null){
             'order_ids'=>json_decode((string)$pay['auto_approved_orders'],true)?:[]];
         $job['result']=$result;
         $save=static function($due) use ($connection,$id,&$job){
-            $data=$due ? json_encode($job,JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE|JSON_THROW_ON_ERROR) : null;
+            $data=json_encode($job,JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE|JSON_THROW_ON_ERROR);
             $s=$connection->prepare("UPDATE pays SET delivery_due=?, delivery_data=? WHERE id=? AND state='approved' AND delivery_due>0");
             $s->bind_param('isi',$due,$data,$id);
             if(!$s->execute()) throw new RuntimeException('delivery checkpoint');
@@ -75,11 +76,32 @@ function v2storeDeliverPayment($hash,$result=null){
             }catch(Throwable $e){$job['report']=false; $job['error']='ساخت یا ارسال گزارش کامل نشد.';}
             $save($due);
         }
-        if($job['status'] && $job['report']) $save(0);
+        if(empty($job['customer'])){
+            $job['customer']=false;$customerComplete=true;
+            if(in_array($pay['type'],['BUY_SUB','RENEW_ACCOUNT'],true)){
+                foreach(json_decode((string)$pay['auto_approved_orders'],true)?:[] as $oid){
+                    if(!empty($job['customer_orders'][$oid]))continue;
+                    try{
+                        $guard=v2safeLock($oid);
+                        $order=$guard?v2safeOrder($oid):null;
+                        if(!$guard){$customerComplete=false;continue;}
+                        if(!$order || (int)$order['userid']!==(int)$pay['user_id'] || (int)$order['status']!==1){$job['customer_orders'][$oid]=true;continue;}
+                        $job['customer_orders'][$oid]=v2safeDeliverOrder($order,$pay);
+                        if(!$job['customer_orders'][$oid])$customerComplete=false;
+                    }catch(Throwable $e){$customerComplete=false;}
+                    finally{unset($guard);}
+                    $save($due);
+                }
+            }
+            $job['customer']=$customerComplete;
+            $save($due);
+        }
+        if($job['status'] && $job['report'] && $job['customer']) $save(0);
         elseif($job['attempt']>=6){
             $failed=[];
             if(!$job['status']) $failed[]='ویرایش رسید مدیریت';
             if(!$job['report']) $failed[]='گزارش آمار: '.$job['error'];
+            if(!$job['customer'])$failed[]='ارسال لینک مشتری';
             $save(0);
             bot('sendMessage',['chat_id'=>$admin,'text'=>"⚠️ پس از چند تلاش، تحویل پیام تأیید نشد.\nکد پرداخت: $hash\n".implode("\n",$failed)."\nسفارش ثبت شده است؛ دوباره تأیید نکنید."]);
         }
@@ -95,6 +117,7 @@ function v2storeDeliverPayment($hash,$result=null){
 // A timeout after submitting a change does not mean that the panel rejected it.
 function v2storeWriteConfirmedOrRejected(&$response,$hash){
     if(is_array($response)) $response=(object)$response;
+    if(is_object($response) && !empty(((array)($response->obj??[]))['nodePending'])){v2raystore_holdApprovalForReview($hash);return false;}
     if(is_object($response) && empty($response->uncertain)
         && in_array($response->success??null,[true,false,1,0,'1','0'],true)) return true;
     v2raystore_holdApprovalForReview($hash);

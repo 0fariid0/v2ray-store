@@ -156,7 +156,8 @@ function v2raystore_runWalletPayment($hashId, $route, $userId){
 
 function v2raystore_holdApprovalForReview($hashId){
     global $connection;
-    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'approval_review' WHERE `hash_id` = ? AND `state` IN ('processing','auto_processing')");
+    if(v2raystore_walletApprovalOwns($hashId))$GLOBALS['v2raystore_wallet_attempt']['uncertain']=true;
+    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'approval_review' WHERE `hash_id` = ? AND `state` IN ('processing','auto_processing','wallet_processing')");
     $stmt->bind_param('s', $hashId);
     $stmt->execute();
     $stmt->close();

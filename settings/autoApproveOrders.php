@@ -29,7 +29,7 @@ if(($argv[1]??'')==='--report'){
        (empty($pay['auto_approved']) || !v2raystore_reportIsEnabled(v2raystore_reportEventKey('auto_approved'),'on')))
         exit("Report disabled.\n");
     $s=$connection->prepare("UPDATE pays SET delivery_data=?,delivery_due=UNIX_TIMESTAMP() WHERE id=? AND state='approved' AND delivery_due=0");
-    $data=json_encode(['status'=>true]);
+    $data=json_encode(['status'=>true,'customer'=>true]);
     $s->bind_param('si',$data,$pay['id']);
     $s->execute();
     if($s->affected_rows!==1) exit("Report already queued.\n");
