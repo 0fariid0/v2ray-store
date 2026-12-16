@@ -13,6 +13,7 @@ require_once __DIR__ . '/settings/clientIdentity.php';
 require_once __DIR__ . '/settings/configHistory.php';
 require_once __DIR__ . '/settings/orderIntegrity.php';
 require_once __DIR__ . '/settings/paymentDelivery.php';
+require_once __DIR__ . '/settings/serviceSafety.php';
 
 $connection = new mysqli('localhost',$dbUserName,$dbPassword,$dbName);
 if($connection->connect_error){
@@ -6044,6 +6045,9 @@ function v2raystore_sanaeiNewCsrfToken($curl, $baseUrl, $session){
     $baseUrl = rtrim((string)$baseUrl, '/');
     if($baseUrl === '') return '';
 
+    static $cache=[];
+    $key=hash('sha256',$baseUrl.'|'.$session);
+    if(isset($cache[$key]))return $cache[$key];
     $csrfCurl = curl_init();
     curl_setopt_array($csrfCurl, array(
         CURLOPT_URL => $baseUrl . '/csrf-token',
@@ -6069,7 +6073,7 @@ function v2raystore_sanaeiNewCsrfToken($curl, $baseUrl, $session){
     $response = curl_exec($csrfCurl);
     curl_close($csrfCurl);
     $decoded = json_decode((string)$response, true);
-    if(is_array($decoded) && !empty($decoded['success']) && isset($decoded['obj'])) return (string)$decoded['obj'];
+    if(is_array($decoded) && !empty($decoded['success']) && isset($decoded['obj'])) return $cache[$key]=(string)$decoded['obj'];
     return '';
 }
 
@@ -6125,6 +6129,7 @@ function v2raystore_sanaeiNewNormalizeClientPayload($client){
     if(array_key_exists('enable', $client)){
         $client['enable'] = ($client['enable'] === true || $client['enable'] === 1 || $client['enable'] === '1' || $client['enable'] === 'true' || $client['enable'] === 'on');
     }
+    $client['limitHwid']=0;
     return $client;
 }
 
@@ -6251,7 +6256,9 @@ function v2raystore_sanaeiRequestJson($server_info, $endpoint, $method = 'GET', 
     if($payload !== null) curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
     elseif($method === 'POST') curl_setopt($curl, CURLOPT_POSTFIELDS, '');
     $response = curl_exec($curl);
+    $httpStatus=(int)curl_getinfo($curl,CURLINFO_HTTP_CODE);
     curl_close($curl);
+    if($method!=='GET' && ($response===false || $httpStatus===0 || $httpStatus===408 || $httpStatus>=500))return null;
     $decoded = json_decode((string)$response, true);
     // Retry reads only. A write timeout is ambiguous and must never double-credit a client.
     if(strtoupper($method) === 'GET' && !$refreshSession &&
@@ -6402,11 +6409,13 @@ function v2raystore_buttonStyleByCallback($button){
         $button['style'] = 'primary';
         return $button;
     }
-    if(isset($button['style'])){
+    if(in_array($callback,['v2raystore','noop','none','null'],true)){unset($button['style']);return $button;}
+    if(isset($button['style']) && in_array(strtolower(trim((string)$button['style'])),$allowedStyles,true)){
         $style = strtolower(trim((string)$button['style']));
         $button['style'] = in_array($style, $allowedStyles, true) ? $style : 'primary';
         return $button;
     }
+    if(preg_match('/^(?:unban|unblock|restore|enable|activate)/i',$callback) || preg_match('/^(?:✅\s*)?(?:رفع مسدودیت|رفع مسدودی|فعال کردن|فعال‌سازی)/u',$text)){ $button['style']='success';return $button; }
     if(v2raystore_buttonIsRealApproveAction($button)){
         $button['style'] = 'success';
         return $button;
@@ -6453,7 +6462,9 @@ function v2raystore_styleInlineKeyboard($keyboard){
 function v2raystore_styleReplyKeyboardButton($button){
     if(is_string($button)) $button = ['text' => $button];
     if(!is_array($button) || !isset($button['text'])) return $button;
-    return v2raystore_buttonStyleByCallback($button);
+    $button=v2raystore_buttonStyleByCallback($button);
+    $button['style']=$button['style']??'primary';
+    return $button;
 }
 
 function v2raystore_styleReplyKeyboard($keyboard){
@@ -14116,7 +14127,7 @@ function getOrderDetailKeys($from_id, $id, $offset = 0){
             
              
             $renewUpdateRow = [];
-            if($botState['renewConfigLinkState'] == "on") $renewUpdateRow[] = ['text'=>$buttonValues['renew_connection_link'],'callback_data'=>'changAccountConnectionLink' . $id];
+            if($botState['renewConfigLinkState'] == "on") $renewUpdateRow[] = ['text'=>$buttonValues['renew_connection_link'],'callback_data'=>'changAccountConnectionLink' . $id . ':' . substr(hash('sha256',(string)$uuid),0,10)];
             if(!$isSubOnlyOrder && $botState['updateConfigLinkState'] == "on") $renewUpdateRow[] = ['text'=>$buttonValues['update_config_connection'],'callback_data'=>'updateConfigConnectionLink' . $id];
             if(count($renewUpdateRow) > 0) $keyboard[] = $renewUpdateRow;
             
@@ -14580,6 +14591,7 @@ function editInboundTraffic($server_id, $uuid, $volume, $days, $editType = null)
     $panel_url = $server_info['panel_url'];
     $cookie = 'Cookie: session='.$server_info['cookie'];
     $serverType = $server_info['type'];
+    if($serverType === 'sanaei_new') return v2safeCentralTraffic($server_info,$server_id,$uuid,$volume,$days,$editType);
     $exactEdit = is_array($editType) ? $editType : [];
     $exactTotalBytes = array_key_exists('total_bytes', $exactEdit) ? intval($exactEdit['total_bytes']) : null;
     $exactExpireMs = array_key_exists('expire_ms', $exactEdit) ? intval($exactEdit['expire_ms']) : null;
@@ -15045,6 +15057,11 @@ function changeClientState($server_id, $inbound_id, $uuid){
 
     if($serverType == "sanaei_new"){
         $url = "$panel_url/panel/api/clients/update/" . rawurlencode($email);
+        $live=v2id_readClient($server_info,$email)['obj']['client']??null;
+        if(!$live){curl_close($curl);return v2safeRejected('اطلاعات کامل کلاینت دریافت نشد.');}
+        $payload=v2safeClientPayload($live);
+        foreach (['enable'] as $field) if(array_key_exists($field,$editedClient))$payload[$field]=$editedClient[$field];
+        $editedClient=$payload;
         v2raystore_sanaeiNewJsonPost($curl, $url, $session, $editedClient);
         $response = curl_exec($curl);
         curl_close($curl);
@@ -15214,6 +15231,11 @@ function renewClientUuid($server_id, $inbound_id, $uuid, $newUuid = null, $newSu
 
     if($serverType == "sanaei_new"){
         $url = "$panel_url/panel/api/clients/update/" . rawurlencode($email);
+        $live=v2id_readClient($server_info,$email)['obj']['client']??null;
+        if(!$live){curl_close($curl);return v2safeRejected('اطلاعات کامل کلاینت دریافت نشد.');}
+        $payload=v2safeClientPayload($live);
+        foreach (['id', 'password', 'subId'] as $field) if(array_key_exists($field,$editedClient))$payload[$field]=$editedClient[$field];
+        $editedClient=$payload;
         v2raystore_sanaeiNewJsonPost($curl, $url, $session, $editedClient);
         $response = curl_exec($curl);
         curl_close($curl);
@@ -15385,6 +15407,11 @@ function editClientRemark($server_id, $inbound_id, $uuid, $newRemark){
 
     if($serverType == "sanaei_new"){
         $url = "$panel_url/panel/api/clients/update/" . rawurlencode($email);
+        $live=v2id_readClient($server_info,$email)['obj']['client']??null;
+        if(!$live){curl_close($curl);return v2safeRejected('اطلاعات کامل کلاینت دریافت نشد.');}
+        $payload=v2safeClientPayload($live);
+        foreach (['email'] as $field) if(array_key_exists($field,$editedClient))$payload[$field]=$editedClient[$field];
+        $editedClient=$payload;
         v2raystore_sanaeiNewJsonPost($curl, $url, $session, $editedClient);
         $response = curl_exec($curl);
         curl_close($curl);
@@ -15499,6 +15526,7 @@ function editClientTraffic($server_id, $inbound_id, $uuid, $volume, $days, $edit
     $panel_url = $server_info['panel_url'];
     $cookie = 'Cookie: session='.$server_info['cookie'];
     $serverType = $server_info['type'];
+    if($serverType === 'sanaei_new') return v2safeCentralTraffic($server_info,$server_id,$uuid,$volume,$days,$editType);
     $exactEdit = is_array($editType) ? $editType : [];
     $exactTotalBytes = array_key_exists('total_bytes', $exactEdit) ? intval($exactEdit['total_bytes']) : null;
     $exactExpireMs = array_key_exists('expire_ms', $exactEdit) ? intval($exactEdit['expire_ms']) : null;
@@ -15943,6 +15971,7 @@ function resetClientTraffic($server_id, $remark, $inboundId = null){
     $serverType = $server_info['type'];
 
 
+    if($serverType==='sanaei_new')return (object)(v2raystore_sanaeiRequestJson($server_info,'/panel/api/clients/resetTraffic/'.rawurlencode($remark),'POST')??[]);
     $serverName = $server_info['username'];
     $serverPass = $server_info['password'];
     
@@ -22929,7 +22958,7 @@ function v2raystore_sendRenewedServiceLinksToUser($uid, $order, $volume, $days){
     $base .= "🔋 حجم باقی‌مانده: <b>{$volumeDisplay}</b>\n";
     $base .= "⏰ روز باقی‌مانده: <b>{$daysDisplay}</b>";
 
-    $sent = false;
+    $sent = false; $allDelivered=true;
     if(!empty($opts['config']) && !empty($links)){
         foreach($links as $link){
             $link = trim((string)$link);
@@ -22942,7 +22971,7 @@ function v2raystore_sendRenewedServiceLinksToUser($uid, $order, $volume, $days){
                 $res = sendMessage($msg, $keyboard, 'HTML', $uid);
                 $ok = function_exists('v2raystore_telegramResponseOk') ? v2raystore_telegramResponseOk($res) : true;
             }
-            if($ok) $sent = true;
+            if($ok) $sent = true; else $allDelivered=false;
         }
     }
 
@@ -22956,9 +22985,9 @@ function v2raystore_sendRenewedServiceLinksToUser($uid, $order, $volume, $days){
             $res = sendMessage($msg, $keyboard, 'HTML', $uid);
             $ok = function_exists('v2raystore_telegramResponseOk') ? v2raystore_telegramResponseOk($res) : true;
         }
-        if($ok) $sent = true;
+        if($ok) $sent = true; else $allDelivered=false;
     }
-    return $sent;
+    return $sent && $allDelivered;
 }
 }
 
@@ -23005,7 +23034,7 @@ function v2raystore_sendConfigLinksToUser($uid, $remark, $protocol, $volume, $da
     if(!defined('IMAGE_WIDTH')) define('IMAGE_WIDTH', 540);
     if(!defined('IMAGE_HEIGHT')) define('IMAGE_HEIGHT', 540);
 
-    $sentAny = false;
+    $sentAny = false; $allDelivered=true;
     foreach($links as $link){
         $link = (string)$link;
         if(trim($link) === '') continue;
@@ -23032,9 +23061,9 @@ function v2raystore_sendConfigLinksToUser($uid, $remark, $protocol, $volume, $da
             $res = sendMessage($plain, $keyboard, null, $uid);
             $sendOk = function_exists('v2raystore_telegramResponseOk') ? v2raystore_telegramResponseOk($res) : true;
         }
-        if($sendOk) $sentAny = true;
+        if($sendOk) $sentAny = true; else $allDelivered=false;
     }
-    return $sentAny;
+    return $sentAny && $allDelivered;
 }
 
 function v2raystore_lockPayForApproval($hashId, $auto = false){
@@ -23058,7 +23087,7 @@ function v2raystore_lockPayForApproval($hashId, $auto = false){
         return ['ok'=>false, 'message'=>'این سفارش دیگر در وضعیت قابل تأیید خودکار نیست.'];
     }
 
-    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'processing', `approval_error` = NULL, `approval_error_date` = 0 WHERE `hash_id` = ? AND (`state` = 'sent' OR (`state` = 'pending' AND COALESCE(`payid`,'') = ''))");
+    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'processing', `approval_error` = NULL, `approval_error_date` = UNIX_TIMESTAMP() WHERE `hash_id` = ? AND (`state` = 'sent' OR (`state` = 'pending' AND COALESCE(`payid`,'') = ''))");
     if(!$stmt) return ['ok'=>false, 'message'=>'قفل‌گذاری سفارش ممکن نیست.'];
     $stmt->bind_param('s', $hashId);
     $stmt->execute();
@@ -23433,6 +23462,8 @@ function v2raystore_restorePanelServiceExact($snapshot){
     if(is_array($response) && isset($response['success']) && empty($response['success'])){
         return ['ok'=>false, 'message'=>'خطای پنل در برگشت سرویس: ' . ($response['msg'] ?? 'نامشخص')];
     }
+    $r=(array)$response;
+    if(empty($r['success']) || !empty($r['uncertain']) || !empty(((array)($r['obj']??[]))['nodePending']))return ['ok'=>false,'message'=>'برگشت پنل هنوز تأیید نشده است.'];
     return ['ok'=>true, 'message'=>'اطلاعات پنل برگشت داده شد.'];
 }
 
@@ -23458,56 +23489,23 @@ function v2raystore_cancelApprovedRenewPay($pay, $reason){
     }
     $orderId = intval($snapshot['order_id']);
 
-    // در تمدید افزایشی فقط همان حجم و روزی که این تمدید اضافه کرده کم می‌شود.
-    // این کار افزایش‌های دیگری را که بعداً روی سرویس انجام شده‌اند حفظ می‌کند.
-    $effect = $meta['renew_effect'] ?? null;
-    if(is_array($effect) && ($effect['mode'] ?? '') === 'add'){
-        $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ? LIMIT 1");
-        if($stmt){
-            $stmt->bind_param('i', $orderId);
-            $stmt->execute();
-            $currentOrder = $stmt->get_result()->fetch_assoc();
-            $stmt->close();
-            if($currentOrder){
-                if(function_exists('v2raystore_rewardInspectOrderQuota')){
-                    $currentQuota = v2raystore_rewardInspectOrderQuota($currentOrder);
-                    if(is_array($currentQuota) && !empty($currentQuota['ok'])){
-                        $currentBytes = max(0, intval($currentQuota['total_bytes'] ?? 0));
-                        $addedBytes = max(0, intval($effect['volume_bytes'] ?? 0));
-                        $snapshot['volume_bytes'] = max(0, $currentBytes - $addedBytes);
-                        $snapshot['volume_gb'] = $snapshot['volume_bytes'] / 1073741824;
-                    }
-                }
-                if(function_exists('v2raystore_getOrderRemainingSummary')){
-                    $currentTime = v2raystore_getOrderRemainingSummary($currentOrder);
-                    if(is_array($currentTime) && intval($currentTime['expire_date'] ?? 0) > 0){
-                        $addedSeconds = max(0, intval($effect['applied_days'] ?? 0)) * 86400;
-                        $snapshot['expire_date'] = max(0, intval($currentTime['expire_date']) - $addedSeconds);
-                    }
-                }
-            }
-        }
-    }
-
+    $serviceGuard=v2safeLock($orderId);
+    if(!$serviceGuard)return ['ok'=>false,'message'=>'عملیات دیگری روی سرویس در جریان است.'];
+    $pay=v2raystore_getPayByHash($hashId);
+    $current=v2safeOrder($orderId);
+    $expected=json_decode(v2raystore_getSettingValue('RENEW_AFTER_'.$hashId,''),true);
+    if(($meta['renew_effect']['mode']??'')!=='add' || !$current || !$expected || v2safeSnapshot($current)!==$expected)
+        return ['ok'=>false,'message'=>'اطلاعات بعد از تمدید تغییر کرده یا موجود نیست؛ برگشت خودکار برای حفظ سرویس متوقف شد.'];
+    if(!v2safeClaimCancel($pay))return ['ok'=>false,'message'=>'وضعیت پرداخت تغییر کرده است.'];
+    // Keep current credentials and link metadata; only restore quota and expiry.
+    foreach(['uuid','remark','server_id','inbound_id'] as $f)$snapshot[$f]=$current[$f];
     $restore = v2raystore_restorePanelServiceExact($snapshot);
     if(empty($restore['ok'])) return $restore;
 
-    $fileid = intval($snapshot['fileid'] ?? 0);
-    $expire = intval($snapshot['expire_date'] ?? 0);
-    $link = (string)($snapshot['link'] ?? '');
-    $amount = intval($snapshot['amount'] ?? 0);
-    $stmt = $connection->prepare("UPDATE `orders_list` SET `fileid` = ?, `expire_date` = ?, `link` = ?, `amount` = ?, `notif` = 0 WHERE `id` = ? LIMIT 1");
-    if(!$stmt) return ['ok'=>false, 'message'=>'برگشت اطلاعات سفارش در دیتابیس ناموفق بود.'];
-    $stmt->bind_param('iisii', $fileid, $expire, $link, $amount, $orderId);
-    $ok = $stmt->execute();
-    $stmt->close();
-    if(!$ok) return ['ok'=>false, 'message'=>'برگشت اطلاعات سفارش در دیتابیس ناموفق بود.'];
-
-    $reason = trim((string)$reason);
-    $cancelledDate = time();
-    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'auto_cancelled', `cancel_reason` = ?, `cancelled_date` = ? WHERE `hash_id` = ? LIMIT 1");
-    if($stmt){ $stmt->bind_param('sis', $reason, $cancelledDate, $hashId); $stmt->execute(); $stmt->close(); }
-
+    $expire=intval($snapshot['expire_date']);
+    $stmt=$connection->prepare("UPDATE orders_list SET expire_date=?,notif=0 WHERE id=?");
+    $stmt->bind_param('ii',$expire,$orderId);$ok=$stmt->execute();$stmt->close();
+    if(!$ok || !v2safeCancelSettle($pay,$reason))return ['ok'=>false,'message'=>'برگشت پنل انجام شد؛ تسویه نیاز به بررسی دارد.'];
     $uid = intval($pay['user_id'] ?? 0);
     if($uid > 0){
         sendMessage("↩️ تمدید سرویس شما توسط مدیریت لغو شد و سرویس به وضعیت قبل از تمدید برگشت.\n\n📝 دلیل:\n" . $reason, null, 'HTML', $uid);
@@ -23550,7 +23548,7 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
     if(($auto && $previousState === 'auto_processing') || ($previousState === 'wallet_processing' && v2raystore_walletApprovalOwns($hashId))){
         $approvalLocked = true;
     }else{
-        $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'processing' WHERE `hash_id` = ? AND `state` IN ($placeholders) AND (`state` <> 'pending' OR COALESCE(`payid`,'') = '')");
+        $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'processing', `approval_error_date`=UNIX_TIMESTAMP() WHERE `hash_id` = ? AND `state` IN ($placeholders) AND (`state` <> 'pending' OR COALESCE(`payid`,'') = '')");
         if(!$stmt) return $fail('قفل‌گذاری تمدید ناموفق بود.');
         $stmt->bind_param('s', $hashId);
         $stmt->execute();
@@ -23582,6 +23580,8 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
     $price = intval($payInfo['price'] ?? 0);
     if(!v2raystore_walletApprovalOwns($hashId)) $price -= (int)($payInfo['wallet_quote'] ?? 0);
 
+    $serviceGuard=v2safeLock($orderId);
+    if(!$serviceGuard)return $fail('عملیات دیگری روی همین سرویس در حال انجام است؛ کمی صبر کنید.');
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ? LIMIT 1");
     if(!$stmt) return $fail('سفارش اصلی پیدا نشد.');
     $stmt->bind_param('i', $orderId);
@@ -23767,6 +23767,9 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
         $stmt->close();
     }
 
+    $postOrder=v2safeOrder($orderId);
+    $postState=$postOrder?v2safeSnapshot($postOrder):null;
+    if($postState) v2raystore_setSettingValue('RENEW_AFTER_'.$hashId,json_encode($postState));
     $ordersJson = json_encode([$orderId], JSON_UNESCAPED_UNICODE);
     $autoFlag = $auto ? 1 : 0;
     if(!v2raystore_finishDeferredWallet($payInfo, $autoFlag, $now, $ordersJson)){
@@ -23804,18 +23807,7 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
 
     // بعد از تمدید، لینک اتصال به‌روز همان سرویس را دوباره همراه QR ارسال کن.
     // این مرحله جدا از خود تمدید است؛ خطای تلگرام نباید باعث تمدید دوباره یا برگشت پرداخت شود.
-    if(function_exists('v2raystore_sendRenewedServiceLinksToUser')){
-        $renewDeliveryOk = v2raystore_sendRenewedServiceLinksToUser($uid, $renewedOrderForLive, $finalVolumeText, $finalDaysText);
-        if(!$renewDeliveryOk){
-            @usleep(250000);
-            $renewDeliveryOk = v2raystore_sendRenewedServiceLinksToUser($uid, $renewedOrderForLive, $finalVolumeText, $finalDaysText);
-        }
-        if(!$renewDeliveryOk && function_exists('v2raystore_reportEvent')){
-            v2raystore_reportEvent('⚠️ خطای ارسال لینک بعد از تمدید', "🆔 کاربر: <code>{$uid}</code>
-🔮 سرویس: <code>" . htmlspecialchars($remark, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . "</code>
-📝 تمدید انجام شده اما ارسال لینک/QR از تلگرام ناموفق بوده است.", null, 'renew_delivery_failed');
-        }
-    }
+    // The durable payment delivery queue sends current links after commit.
 
     // جایزه تمدید باید بعد از موفقیت کامل تمدید و در یک پیام جدا اعمال شود.
     if($price > 0 && function_exists('v2raystore_rewardMaybeAward')){
@@ -23932,6 +23924,9 @@ function v2raystore_approveSentOrderByHash($hashId, $auto = false){
         $remark = $configInfo['remark'] ?? '';
         $isMarzban = !empty($configInfo['marzban']);
         $renewInbound = intval($payInfo['volume']);
+        $q=$connection->prepare("SELECT id FROM orders_list WHERE server_id=? AND userid=? AND uuid=? LIMIT 2");
+        $q->bind_param('iis',$server_id,$uid,$uuid);$q->execute();$ids=$q->get_result();$legacyId=$ids->num_rows===1?(int)$ids->fetch_assoc()['id']:0;$q->close();
+        if($legacyId){$serviceGuard=v2safeLock($legacyId);if(!$serviceGuard)return $fail('سرویس در حال پردازش است.');}
         v2raystore_walletApprovalMutating($hashId);
         if($isMarzban) $response = editMarzbanConfig($server_id, ['remark'=>$remark, 'days'=>$days, 'volume'=>$volume]);
         else $response = ($renewInbound > 0) ? editClientTraffic($server_id, $renewInbound, $uuid, $volume, $days, 'renew') : editInboundTraffic($server_id, $uuid, $volume, $days, 'renew');
@@ -24139,15 +24134,8 @@ function v2raystore_approveSentOrderByHash($hashId, $auto = false){
         }
         $orderIds[] = $newOrderId;
         $remarks[] = $remark;
-        $sendOk = v2raystore_sendConfigLinksToUser($uid, $remark, $protocol, $volume, $days, $vraylink, $subLink, $serverType, $linkOptions);
-        if(!$sendOk){
-            @usleep(300000);
-            $sendOk = v2raystore_sendConfigLinksToUser($uid, $remark, $protocol, $volume, $days, $vraylink, $subLink, $serverType, $linkOptions);
-        }
-        if(!$sendOk){
-            $deliveryFailed = true;
-            $deliveryFailedRemarks[] = $remark;
-        }
+        // Customer delivery is queued by the committed payment.
+
     }
 
     if($inbound_id == 0){
@@ -24262,6 +24250,8 @@ function v2raystore_approveIncreaseVolumePayByHash($hashId, $auto = false){
     $price = intval($payInfo['price'] ?? 0);
     if(!v2raystore_walletApprovalOwns($hashId)) $price -= (int)($payInfo['wallet_quote'] ?? 0);
 
+    $serviceGuard=v2safeLock($orderId);
+    if(!$serviceGuard)return $fail('عملیات دیگری روی همین سرویس در حال انجام است؛ کمی صبر کنید.');
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ? LIMIT 1");
     if(!$stmt) return $fail('سفارش اصلی پیدا نشد.');
     $stmt->bind_param('i', $orderId);
@@ -24443,6 +24433,8 @@ function v2raystore_approveIncreaseDayPayByHash($hashId, $auto = false){
     $price = intval($payInfo['price'] ?? 0);
     if(!v2raystore_walletApprovalOwns($hashId)) $price -= (int)($payInfo['wallet_quote'] ?? 0);
 
+    $serviceGuard=v2safeLock($orderId);
+    if(!$serviceGuard)return $fail('عملیات دیگری روی همین سرویس در حال انجام است؛ کمی صبر کنید.');
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ? LIMIT 1");
     if(!$stmt) return $fail('سفارش اصلی پیدا نشد.');
     $stmt->bind_param('i', $orderId);
@@ -24534,7 +24526,7 @@ function v2raystore_recoverStuckAutoProcessingOrders($olderThanSeconds = 300){
     $olderThanSeconds = max(1800, intval($olderThanSeconds));
     $recentProcessingCutoff = time() - $olderThanSeconds;
     $legacyStuckCutoff = time() - max(900, $olderThanSeconds * 3);
-    $stmt = @$connection->prepare("UPDATE `pays` SET `state` = 'approval_review', `approval_error` = 'تأیید خودکار ناتمام مانده؛ وضعیت پنل را بررسی کنید.', `approval_error_date` = UNIX_TIMESTAMP() WHERE `state` = 'auto_processing' AND COALESCE(`auto_approved`,0) = 0 AND ((COALESCE(`approval_error_date`,0) > 0 AND `approval_error_date` <= ?) OR (COALESCE(`approval_error_date`,0) = 0 AND COALESCE(NULLIF(`sent_date`,0), `request_date`, 0) <= ?))");
+    $stmt = @$connection->prepare("UPDATE `pays` SET `state` = 'approval_review', `approval_error` = 'تأیید خودکار ناتمام مانده؛ وضعیت پنل را بررسی کنید.', `approval_error_date` = UNIX_TIMESTAMP() WHERE `state` IN ('auto_processing','processing','wallet_processing','cancel_processing') AND ((COALESCE(`approval_error_date`,0) > 0 AND `approval_error_date` <= ?) OR (COALESCE(`approval_error_date`,0) = 0 AND COALESCE(NULLIF(`sent_date`,0), `request_date`, 0) <= ?))");
     if(!$stmt) return 0;
     $stmt->bind_param('ii', $recentProcessingCutoff, $legacyStuckCutoff);
     $stmt->execute();
@@ -24828,7 +24820,7 @@ function v2raystore_cancelAutoApprovedPay($hashId, $reason){
     $stmt->execute();
     $pay = $stmt->get_result()->fetch_assoc();
     $stmt->close();
-    if(!$pay) return ['ok'=>false, 'message'=>'پرداخت پیدا نشد.'];
+    if(!$pay || ($pay['state']??'')!=='approved') return ['ok'=>false, 'message'=>'پرداخت پیدا نشد.'];
     if(in_array((string)($pay['type'] ?? ''), ['RENEW_ACCOUNT','RENEW_SCONFIG'], true)){
         return v2raystore_cancelApprovedRenewPay($pay, $reason);
     }
@@ -24845,6 +24837,10 @@ function v2raystore_cancelAutoApprovedPay($hashId, $reason){
         }
     }
     if(count($orders) == 0) return ['ok'=>false, 'message'=>'سفارشی برای حذف پیدا نشد یا این مورد تمدید بوده و حذف خودکار ندارد.'];
+    $guards=[];
+    sort($orders,SORT_NUMERIC);
+    foreach($orders as $oid){$g=v2safeLock($oid);if(!$g)return ['ok'=>false,'message'=>'سرویس در حال پردازش است.'];$guards[]=$g;}
+    if(!v2safeClaimCancel($pay))return ['ok'=>false,'message'=>'وضعیت پرداخت تغییر کرده است.'];
     $deleted = 0;
     foreach($orders as $oid){
         $r = v2raystore_deleteOrderCompletely($oid, $reason);
@@ -24853,9 +24849,7 @@ function v2raystore_cancelAutoApprovedPay($hashId, $reason){
         }
         $deleted++;
     }
-    $cancelledDate = time();
-    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'auto_cancelled', `cancel_reason` = ?, `cancelled_date` = ? WHERE `hash_id` = ?");
-    if($stmt){ $stmt->bind_param('sis', $reason, $cancelledDate, $hashId); $stmt->execute(); $stmt->close(); }
+    if(!v2safeCancelSettle($pay,$reason))return ['ok'=>false,'message'=>'سرویس حذف شد؛ برگشت وجه نیازمند بررسی است.'];
     $uid = intval($pay['user_id']);
     sendMessage("❌ سفارش شما توسط مدیریت لغو شد.\n\n📝 دلیل لغو:\n" . $reason, null, 'HTML', $uid);
     return ['ok'=>true, 'message'=>"$deleted سفارش حذف شد.", 'deleted'=>$deleted, 'user_id'=>$uid];

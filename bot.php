@@ -13163,7 +13163,7 @@ if(preg_match('/^updateAllUserConfigs(\d+)_(\d+)/', $data, $match) && ($from_id 
     exit();
 }
 
-if(preg_match('/^changAccountConnectionLink(\d+)$/D', $data,$match)){
+if(preg_match('/^changAccountConnectionLink(\d+)(?::([a-f0-9]{10}))?$/D', $data,$match)){
     require_once __DIR__.'/settings/rotateLinks.php';
     if (($botState['renewConfigLinkState'] ?? 'off') !== 'on') { alert('این گزینه غیرفعال است.', true); exit; }
     $oid = intval($match[1]);
@@ -13198,6 +13198,13 @@ if(preg_match('/^changAccountConnectionLink(\d+)$/D', $data,$match)){
     $fresh->bind_param('iis',$oid,$ownerId,$order['uuid']); $fresh->execute();
     $order=$fresh->get_result()->fetch_assoc(); $fresh->close();
     if (!$order) { alert('وضعیت سرویس تغییر کرده؛ جزئیات را دوباره باز کنید.',true); exit; }
+    if(!empty($match[2]) && $match[2]!==substr(hash('sha256',(string)$order['uuid']),0,10)){
+        // A prior click already changed the credential. Never rotate again from an old button.
+        $pending=json_decode(v2raystore_getSettingValue('ROTATE_LINK_'.$oid,''),true);
+        if(empty($pending['applied'])||($pending['uuid']??null)!==$order['uuid']){
+            alert('این لینک قبلاً تغییر کرده؛ جزئیات سرویس را دوباره باز کنید.',true);exit;
+        }
+    }
     alert($mainValues['please_wait_message']);
     try { $result = farid_renewAccountConnectionLinks($order); }
     catch (RuntimeException $e) { $result=['ok'=>false,'message'=>($e instanceof mysqli_sql_exception ? 'ثبت تغییرات در دیتابیس کامل نشد.' : $e->getMessage())]; }
@@ -13214,6 +13221,7 @@ if(preg_match('/^changAccountConnectionLink(\d+)$/D', $data,$match)){
     $opts = v2raystore_getAgentDeliveryLinkOptionsForOrder($order);
     $sub = $opts['sub'] ? $result['sub'] : '';
     $sent = v2rotateNotify($ownerId, $remark, $opts['config'] ? $links : [], $sub);
+    if($sent)v2raystore_setSettingValue('ROTATE_LINK_'.$oid,'');
     if (!$sent) sendMessage('لینک تغییر کرد ولی ارسال به مشتری کامل نشد. لینک تازه در جزئیات سرویس قابل دریافت است.',null,null,$from_id);
 
     if($ownerId == $from_id){
@@ -18932,6 +18940,13 @@ function farid_renewAccountConnectionLinks($order){
         return ['ok'=>false, 'message'=>'لینک جدید ساخته نشد.'];
     }
 
+    $order['uuid']=$newUuid;
+    $order['token']=$newToken;
+    $opts=v2raystore_getAgentDeliveryLinkOptionsForOrder($order);
+    $sub=$opts['sub'] ? v2raystore_orderCurrentSubLink($order) : '';
+    if ($opts['sub'] && (!$sub || (v2raystore_isPanelSubscriptionServer($serverType) && strpos($sub,$newToken)===false)))
+        return ['ok'=>false,'message'=>'دسترسی تغییر کرد ولی نشانی ساب تازه تأیید نشد؛ دامنهٔ ساب سرور را بررسی کنید.'];
+
     $vray_link = json_encode($normalizedLinks, JSON_UNESCAPED_UNICODE);
     $stmt = $connection->prepare("UPDATE `orders_list` SET `link`=?, `uuid`=?, `token`=? WHERE `id`=?");
     if(!$stmt){
@@ -18945,13 +18960,6 @@ function farid_renewAccountConnectionLinks($order){
         return ['ok'=>false, 'message'=>'لینک جدید ساخته شد ولی در دیتابیس ذخیره نشد.'];
     }
 
-    $order['uuid']=$newUuid;
-    $order['token']=$newToken;
-    $opts=v2raystore_getAgentDeliveryLinkOptionsForOrder($order);
-    $sub=$opts['sub'] ? v2raystore_orderCurrentSubLink($order) : '';
-    if ($opts['sub'] && (!$sub || (v2raystore_isPanelSubscriptionServer($serverType) && strpos($sub,$newToken)===false)))
-        return ['ok'=>false,'message'=>'دسترسی تغییر کرد ولی نشانی ساب تازه تأیید نشد؛ دامنهٔ ساب سرور را بررسی کنید.'];
-    if ($serverType==='sanaei_new') v2raystore_setSettingValue('ROTATE_LINK_'.$oid,'');
     return [
         'sub'=>$sub,
         'ok' => true,
