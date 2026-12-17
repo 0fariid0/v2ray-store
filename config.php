@@ -550,6 +550,7 @@ v2raystore_ensureOrderNoteColumn();
 if(!function_exists('v2raystore_ensureProfessionalStatsSchema')){
 function v2raystore_ensureProfessionalStatsSchema(){
     global $connection;
+    if(v2raystore_schemaPatchDone('STATS_FAST_V1')) return;
     if(!isset($connection) || !($connection instanceof mysqli)) return;
     $columns = [
         'payment_method' => "ALTER TABLE `pays` ADD `payment_method` varchar(30) NOT NULL DEFAULT '' AFTER `state`",
@@ -571,6 +572,7 @@ function v2raystore_ensureProfessionalStatsSchema(){
     if($idx && $idx->num_rows == 0){
         @($connection->query("ALTER TABLE `pays` ADD INDEX `idx_pays_user_stats` (`user_id`, `state`, `type`, `request_date`)"));
     }
+    v2raystore_markSchemaPatchDone('STATS_FAST_V1');
 }
 v2raystore_ensureProfessionalStatsSchema();
 }
@@ -825,6 +827,7 @@ v2raystore_ensurePlanMultiInboundColumn();
 
 function v2raystore_ensureTestAccountPlansSchema(){
     global $connection;
+    if(v2raystore_schemaPatchDone('TEST_PLAN_FAST_V1')) return;
     if(!isset($connection) || !$connection) return;
 
     $exists = @($connection->query("SHOW COLUMNS FROM `server_plans` LIKE 'is_test_plan'"));
@@ -860,7 +863,10 @@ function v2raystore_ensureTestAccountPlansSchema(){
     @($connection->query("UPDATE `server_plans` SET `is_test_plan` = 0 WHERE COALESCE(`price`,0) != 0"));
     @($connection->query("UPDATE `server_plans` SET `is_test_plan` = 1 WHERE COALESCE(`price`,0) = 0"));
 
-    if(function_exists('v2raystore_schemaPatchDone') && v2raystore_schemaPatchDone('TEST_ACCOUNT_USAGE_MIGRATE_V2')) return;
+    if(v2raystore_schemaPatchDone('TEST_ACCOUNT_USAGE_MIGRATE_V2')){
+        v2raystore_markSchemaPatchDone('TEST_PLAN_FAST_V1');
+        return;
+    }
     @($connection->query("INSERT INTO `test_account_usage` (`userid`, `plan_id`, `server_id`, `inbound_id`, `scope_key`, `order_id`, `created_at`)
         SELECT CAST(o.`userid` AS UNSIGNED), o.`fileid`, o.`server_id`, o.`inbound_id`, CONCAT('s:', o.`server_id`, ':i:', o.`inbound_id`), o.`id`, CAST(o.`date` AS UNSIGNED)
         FROM `orders_list` o
@@ -870,6 +876,7 @@ function v2raystore_ensureTestAccountPlansSchema(){
           AND COALESCE(sp.`price`,0) = 0
           AND NOT EXISTS (SELECT 1 FROM `test_account_usage` tu WHERE tu.`order_id` = o.`id` LIMIT 1)"));
     if(function_exists('v2raystore_markSchemaPatchDone')) v2raystore_markSchemaPatchDone('TEST_ACCOUNT_USAGE_MIGRATE_V2');
+    v2raystore_markSchemaPatchDone('TEST_PLAN_FAST_V1');
 }
 v2raystore_ensureTestAccountPlansSchema();
 
@@ -901,9 +908,9 @@ if(!function_exists('v2raystore_h')){
 
 function v2raystore_ensureServerSalesAccessSchema(){
     global $connection;
+    if(v2raystore_schemaPatchDone('SALES_ACCESS_FAST_V1')) return;
     if(!isset($connection) || !$connection) return;
 
-    // این بخش عمداً همیشه چک می‌شود؛ ممکن است در نسخه‌های قبلی مارک پچ ثبت شده باشد
     // اما ستون/جدول به هر دلیل واقعاً ساخته نشده باشد.
     $exists = @($connection->query("SHOW COLUMNS FROM `server_info` LIKE 'sale_closed'"));
     if($exists && $exists->num_rows == 0){
@@ -917,18 +924,21 @@ function v2raystore_ensureServerSalesAccessSchema(){
         KEY `idx_server_id` (`server_id`)
     ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_persian_ci"));
     if(function_exists('v2raystore_markSchemaPatchDone')) v2raystore_markSchemaPatchDone('SERVER_SALES_ACCESS_V1');
+    v2raystore_markSchemaPatchDone('SALES_ACCESS_FAST_V1');
 }
 v2raystore_ensureServerSalesAccessSchema();
 
 
 function v2raystore_ensureServerDeliveryModeSchema(){
     global $connection;
+    if(v2raystore_schemaPatchDone('DELIVERY_FAST_V1')) return;
     if(!isset($connection) || !$connection) return;
     $exists = @($connection->query("SHOW COLUMNS FROM `server_info` LIKE 'delivery_mode'"));
     if($exists && $exists->num_rows == 0){
         @($connection->query("ALTER TABLE `server_info` ADD `delivery_mode` varchar(20) NOT NULL DEFAULT 'default' AFTER `sale_closed`"));
     }
     if(function_exists('v2raystore_markSchemaPatchDone')) v2raystore_markSchemaPatchDone('SERVER_DELIVERY_MODE_V1');
+    v2raystore_markSchemaPatchDone('DELIVERY_FAST_V1');
 }
 v2raystore_ensureServerDeliveryModeSchema();
 
@@ -10238,12 +10248,16 @@ function v2raystore_updateCurrentTelegramUserInfo($userId, $firstName = '', $las
     $cleanUsername = v2raystore_cleanTelegramUsernameValue($username);
     $storeUsername = $cleanUsername !== '' ? $cleanUsername : 'ندارد';
 
-    $stmt = @$connection->prepare("SELECT `name`, `username` FROM `users` WHERE `userid` = ? LIMIT 1");
-    if(!$stmt) return is_array($currentUserInfo) ? $currentUserInfo : [];
-    $stmt->bind_param('i', $userId);
-    $stmt->execute();
-    $row = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
+    if(isset($currentUserInfo['userid']) && (int)$currentUserInfo['userid']===$userId && array_key_exists('username',$currentUserInfo) && array_key_exists('name',$currentUserInfo)){
+        $row=$currentUserInfo;
+    }else{
+        $stmt = @$connection->prepare("SELECT `name`, `username` FROM `users` WHERE `userid` = ? LIMIT 1");
+        if(!$stmt) return is_array($currentUserInfo) ? $currentUserInfo : [];
+        $stmt->bind_param('i', $userId);
+        $stmt->execute();
+        $row = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+    }
     if(!$row) return is_array($currentUserInfo) ? $currentUserInfo : [];
 
     $oldName = trim((string)($row['name'] ?? ''));
@@ -10374,21 +10388,21 @@ $time = time();
 $update = json_decode(file_get_contents("php://input"));
 if(isset($update->message)){
     $from_id = $update->message->from->id;
-    $text = $update->message->text;
+    $text = $update->message->text ?? null;
     $first_name = htmlspecialchars($update->message->from->first_name);
-    $caption = $update->message->caption;
+    $caption = $update->message->caption ?? null;
     $chat_id = $update->message->chat->id;
-    $last_name = htmlspecialchars($update->message->from->last_name);
+    $last_name = htmlspecialchars($update->message->from->last_name ?? '');
     $username = $update->message->from->username?? " ندارد ";
     $message_id = $update->message->message_id;
-    $forward_from_name = $update->message->reply_to_message->forward_sender_name;
-    $forward_from_id = $update->message->reply_to_message->forward_from->id;
-    $reply_text = $update->message->reply_to_message->text;
+    $forward_from_name = $update->message->reply_to_message->forward_sender_name ?? null;
+    $forward_from_id = $update->message->reply_to_message->forward_from->id ?? null;
+    $reply_text = $update->message->reply_to_message->text ?? null;
 }
 if(isset($update->callback_query)){
     $callbackId = $update->callback_query->id;
     $data = $update->callback_query->data;
-    $text = $update->callback_query->message->text;
+    $text = $update->callback_query->message->text ?? null;
     $message_id = $update->callback_query->message->message_id;
     $chat_id = $update->callback_query->message->chat->id;
     $chat_type = $update->callback_query->message->chat->type;
@@ -10398,7 +10412,7 @@ if(isset($update->callback_query)){
     $last_name = htmlspecialchars($update->callback_query->from->last_name ?? '');
     $markup = json_decode(json_encode($update->callback_query->message->reply_markup->inline_keyboard),true);
 }
-if($from_id < 0) exit();
+if(($from_id ?? 0) < 0) exit();
 // Serialize webhook state changes BEFORE loading the user's conversation state.
 if(defined('V2RAYSTORE_ORDER_WEBHOOK') && (int)($from_id ?? 0) > 0){
     v2raystore_lockOrderConversation($connection, $dbName, $from_id);
@@ -10440,14 +10454,14 @@ function v2raystore_getJoinedStateSafe($channelLock, $userId){
  
 $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'PAYMENT_KEYS'");
 $stmt->execute();
-$paymentKeys = $stmt->get_result()->fetch_assoc()['value'];
+$paymentKeys = $stmt->get_result()->fetch_assoc()['value'] ?? null;
 if(!is_null($paymentKeys)) $paymentKeys = json_decode($paymentKeys,true);
 else $paymentKeys = array();
 $stmt->close();
 
 $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `type` = 'BOT_STATES'");
 $stmt->execute();
-$botState = $stmt->get_result()->fetch_assoc()['value'];
+$botState = $stmt->get_result()->fetch_assoc()['value'] ?? null;
 if(!is_null($botState)) $botState = json_decode($botState,true);
 else $botState = array();
 $stmt->close();
@@ -10455,29 +10469,23 @@ $stmt->close();
 // اعمال تنظیمات جداگانه فروش و کیف پول برای نماینده‌ها بدون تغییر رفتار کاربران عادی.
 $botState = v2seg_applyStates(v2raystore_applyRoleSpecificStates($botState, $userInfo), $userInfo);
 
-$channelLock = $botState['lockChannel'];
-$joniedState = v2raystore_getJoinedStateSafe($channelLock, $from_id);
+$channelLock = $botState['lockChannel'] ?? '';
+// The owner is exempt from both membership enforcement and leave notices.
+$joniedState = (int)($from_id??0)===(int)$admin ? 'member' : v2raystore_getJoinedStateSafe($channelLock, $from_id??0);
 
-if ($update->message->document->file_id) {
+if (!empty($update->message->document->file_id)) {
     $filetype = 'document';
     $fileid = $update->message->document->file_id;
-} elseif ($update->message->audio->file_id) {
+} elseif (!empty($update->message->audio->file_id)) {
     $filetype = 'music';
     $fileid = $update->message->audio->file_id;
-} elseif ($update->message->photo[0]->file_id) {
+} elseif (!empty($update->message->photo[0]->file_id)) {
     $filetype = 'photo';
-    $fileid = $update->message->photo->file_id;
-    if (isset($update->message->photo[2]->file_id)) {
-        $fileid = $update->message->photo[2]->file_id;
-    } elseif ($fileid = $update->message->photo[1]->file_id) {
-        $fileid = $update->message->photo[1]->file_id;
-    } else {
-        $fileid = $update->message->photo[1]->file_id;
-    }
-} elseif ($update->message->voice->file_id) {
+    $fileid = $update->message->photo[2]->file_id ?? $update->message->photo[1]->file_id ?? $update->message->photo[0]->file_id;
+} elseif (!empty($update->message->voice->file_id)) {
     $filetype = 'voice';
     $voiceid = $update->message->voice->file_id;
-} elseif ($update->message->video->file_id) {
+} elseif (!empty($update->message->video->file_id)) {
     $filetype = 'video';
     $fileid = $update->message->video->file_id;
 }

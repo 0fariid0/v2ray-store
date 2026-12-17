@@ -64,6 +64,7 @@ if($robotState == "off" && $from_id != $admin){
 v2raystore_normalizeAdminCallback();
 v2seg_reportRoute();
 v2raystore_handleAdminNavigation();
+if(($from_id == $admin || !empty($userInfo['isAdmin'])) && expiryMenu($data??'', $text??'', $userInfo['step']??'', $message_id??0))exit();
 v2raystore_handleUserBlocking();
 v2seg_admin();
 v2seg_gate();
@@ -5725,7 +5726,6 @@ if($data == 'inboundMoveRun' && ($from_id == $admin || $userInfo['isAdmin'] == t
     exit();
 }
 
-if(($from_id == $admin || !empty($userInfo['isAdmin'])) && expiryMenu($data??'', $text??'', $userInfo['step']??'', $message_id??0))exit();
 
 // وضعیت عملیات
 if($data == "updateConfigsStatus" && ($from_id == $admin || $userInfo['isAdmin'] == true)){
