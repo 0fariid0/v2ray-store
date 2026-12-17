@@ -379,6 +379,8 @@ function v2raystore_warn_remove_orphan_if_checked($order, $state, $notify = true
     if(!empty($state['found']) || empty($state['logged_in'])) return false;
     $orderId = intval($order['id'] ?? 0);
     if($orderId <= 0) return false;
+    // A missing inbound is not proof that a central client is gone.
+    if(($state['server_type']??'')==='sanaei_new' || (v2raystore_orderServerConfig($order['server_id'])['type']??'')==='sanaei_new')return false;
     v2raystore_warn_delete_order_by_id($orderId);
     if($notify && !empty($order['userid'])){
         $remark = htmlspecialchars((string)($order['remark'] ?? ''), ENT_QUOTES, 'UTF-8');
@@ -387,8 +389,6 @@ function v2raystore_warn_remove_orphan_if_checked($order, $state, $notify = true
     return true;
 }
 
-$autoDeleteConfigs = v2raystore_warn_setting_value('CLEAN_OLD_CONFIGS_AUTO', 'off') === 'on';
-$autoDeleteFinishedTests = v2raystore_warn_test_auto_delete_enabled();
 $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `status`=1 AND (`notif` IN (0, -1, -2) OR COALESCE(`notif_kind`, '') != '') ORDER BY `id` ASC LIMIT ? OFFSET ?");
 $stmt->bind_param("ii", $limit, $warnOffset);
 $stmt->execute();
@@ -428,16 +428,7 @@ if($orders){
                     v2raystore_warn_update_notification_state($orderId, -2, $finishKind, intval($order['notif_msg_id'] ?? 0));
                 }
 
-                if($autoDeleteFinishedTests && v2raystore_warn_is_test_order($order)){
-                    $res = v2raystore_warn_delete_config_from_panel($order, $state);
-                    if(!is_null($res)) v2raystore_warn_delete_order_by_id($orderId);
-                    continue;
-                }
-
-                if($autoDeleteConfigs){
-                    $res = v2raystore_warn_delete_config_from_panel($order, $state);
-                    if(!is_null($res)) v2raystore_warn_delete_order_by_id($orderId);
-                }
+                // Only the expiry worker may delete exhausted orders.
                 continue;
             }
 
@@ -470,64 +461,6 @@ if($orders){
         file_put_contents("warnOffset.txt", $warnOffset + $limit);
     }else{
         if(file_exists('warnOffset.txt')) unlink('warnOffset.txt');
-    }
-}
-
-// مرحله حذف خودکار: فقط وقتی گزینه حذف خودکار روشن است. پاکسازی رکوردهای حذف‌شده از پنل مستقل از این گزینه انجام می‌شود.
-$stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `status`=1 AND `notif` > 0 AND `notif` < ? LIMIT 50");
-$stmt->bind_param("i", $time);
-$stmt->execute();
-$orders = $stmt->get_result();
-$stmt->close();
-
-if($orders){
-    if($orders->num_rows>0){
-        while ($order = $orders->fetch_assoc()){
-            $from_id = intval($order['userid']);
-            $remark = $order['remark'];
-            $uuid = $order['uuid'] ?? "0";
-            $server_id = intval($order['server_id']);
-            $inbound_id = intval($order['inbound_id']);
-            $orderId = intval($order['id']);
-
-            $state = v2raystore_warn_order_state($order);
-            if(empty($state['found'])){
-                v2raystore_warn_remove_orphan_if_checked($order, $state, true);
-                continue;
-            }
-
-            if(!$autoDeleteConfigs){
-                // حذف به دلیل پایان حجم/تاریخ تا وقتی حذف خودکار خاموش است انجام نمی‌شود.
-                continue;
-            }
-
-            $expiryTime = intval($state['expiry_time'] ?? 0);
-            $total = intval($state['total'] ?? 0);
-            $totalLeft = intval($state['total_left'] ?? 0);
-            $leftgb = ($total > 0) ? round($totalLeft / 1073741824, 2) : 999999;
-
-            $shouldDelete = false;
-            if($expiryTime > 0 && $expiryTime <= time()) $shouldDelete = true;
-            elseif($total > 0 && $leftgb <= 0) $shouldDelete = true;
-
-            if($shouldDelete){
-                $res = null;
-                if(($state['server_type'] ?? '') == "marzban"){
-                    $res = deleteMarzban($server_id, $remark);
-                }else{
-                    if($inbound_id > 0) $res = deleteClient($server_id, $inbound_id, $uuid, 1);
-                    else $res = deleteInbound($server_id, $uuid, 1);
-                }
-                if(!is_null($res)){
-                    $msg = "💡 کاربر گرامی،\nاشتراک سرویس $remark منقضی شد و از لیست سفارش‌ها حذف گردید. لطفاً از فروشگاه، سرویس جدید خریداری کنید.";
-                    sendMessage($msg, null, null, $from_id);
-                    v2raystore_warn_delete_order_by_id($orderId);
-                    continue;
-                }
-            }else{
-                v2raystore_warn_update_notif_by_order($orderId, 0);
-            }
-        }
     }
 }
 

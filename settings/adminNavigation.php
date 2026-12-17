@@ -60,7 +60,7 @@ function v2raystore_adminMenuTree(){
         'Configs'=>['🧾 مدیریت سرویس‌ها','adminMainMenu',[
             ['🔎 جستجوی کانفیگ','searchUsersConfig'],['➕ ساخت و ثبت سرویس','adminConfigCreateMenu'],
             ['♻️ بروزرسانی و انتقال','adminConfigUpdateMenu'],['🧪 اکانت‌های تست','testAccountManagement'],
-            ['🗑 پاکسازی سرویس‌ها','cleanOldConfigsMenu'],['♻️ قوانین تمدید و سرویس','botSettingsService'],
+            ['🗑 حذف خودکار کانفیگ','cleanOldConfigsMenu'],['♻️ قوانین تمدید و سرویس','botSettingsService'],
             ['🔗 لینک، ساب و تحویل','botSettingsConnections']]],
         'ConfigCreate'=>['➕ ساخت و ثبت سرویس','adminConfigsMenu',[
             ['➕ ثبت کانفیگ کاربر','manualAttachConfig'],['📦 ساخت چند اکانت','createMultipleAccounts']]],
