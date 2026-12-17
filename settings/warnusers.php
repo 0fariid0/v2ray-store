@@ -2,6 +2,11 @@
 if(PHP_SAPI !== 'cli'){ http_response_code(403); exit('CLI only'); }
 include_once __DIR__ . '/../baseInfo.php';
 include_once __DIR__ . '/../config.php';
+// Skip overlapping notification runs. On installs missing the dedicated
+// cron entry, the existing minute job can still drive the expiry queue.
+$warnKey='warn:'.substr(hash('sha256',__DIR__),0,40);
+if(!eqSql('SELECT GET_LOCK(?,0)',$warnKey)->fetch_row()[0])exit;
+try{expiryRun(true);}catch(Throwable $e){error_log('Expiry fallback: '.$e->getCode());}
 $time = time();
 
 if(file_exists("warnOffset.txt")) $warnOffset = intval(file_get_contents("warnOffset.txt"));
@@ -77,14 +82,6 @@ function v2raystore_warn_order_state($order){
 
     if(!is_array($order)) return ['found'=>false, 'logged_in'=>false];
 
-    // مهم: قبل از تصمیم برای هشدار یا حذف، تاریخ واقعی پنل را در دیتابیس ربات sync می‌کنیم.
-    if(function_exists('v2raystore_syncOrderExpiryFromPanel')){
-        $sync = v2raystore_syncOrderExpiryFromPanel($order, true);
-        if(is_array($sync) && !empty($sync['found']) && intval($sync['expire_date'] ?? 0) > 0){
-            $order['expire_date'] = intval($sync['expire_date']);
-        }
-    }
-
     $server_id = intval($order['server_id'] ?? 0);
     $inbound_id = intval($order['inbound_id'] ?? 0);
     $uuid = trim((string)($order['uuid'] ?? ''));
@@ -110,6 +107,32 @@ function v2raystore_warn_order_state($order){
         'expiry_time' => 0,
         'enable' => true,
     ];
+
+    if($serverType==='sanaei_new'){
+        // One central snapshot per panel, not multiple inbound downloads per order.
+        static $indexes=[];
+        if(!array_key_exists($server_id,$indexes))$indexes[$server_id]=eqIndex($serverConfig);
+        $v=$indexes[$server_id][$uuid]??null;
+        if(!$v || !isset($v['used']) || !is_bool($v['enabled']))return $state;
+        $state['found']=$state['logged_in']=true;
+        $state['total']=$v['quota'];
+        $state['total_left']=$v['quota']>0?$v['quota']-$v['used']:PHP_INT_MAX;
+        $state['expiry_time']=$v['expiry'];
+        $state['enable']=$v['enabled'];
+        if($v['expiry']>0 && $v['expiry']!=(int)$order['expire_date']){
+            eqSql('UPDATE orders_list SET expire_date=?,notif=0 WHERE id=? AND expire_date=? AND BINARY uuid=?',
+                $v['expiry'],$order['id'],$order['expire_date'],$uuid);
+        }
+        return $state;
+    }
+
+    // مهم: قبل از تصمیم برای هشدار یا حذف، تاریخ واقعی پنل را در دیتابیس ربات sync می‌کنیم.
+    if(function_exists('v2raystore_syncOrderExpiryFromPanel')){
+        $sync = v2raystore_syncOrderExpiryFromPanel($order, true);
+        if(is_array($sync) && !empty($sync['found']) && intval($sync['expire_date'] ?? 0) > 0){
+            $order['expire_date'] = intval($sync['expire_date']);
+        }
+    }
 
     if($serverType == "marzban"){
         $info = getMarzbanUser($server_id, $remark);
@@ -467,7 +490,7 @@ if($orders){
 // پاکسازی مستقل رکوردهایی که از پنل حذف شده‌اند؛ این بخش به گزینه حذف خودکار وابسته نیست.
 if(file_exists("orphanOffset.txt")) $orphanOffset = intval(file_get_contents("orphanOffset.txt"));
 else $orphanOffset = 0;
-$stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `status`=1 ORDER BY `id` ASC LIMIT ? OFFSET ?");
+$stmt = $connection->prepare("SELECT o.* FROM orders_list o JOIN server_config s ON s.id=o.server_id WHERE o.status=1 AND s.type<>'sanaei_new' ORDER BY o.id ASC LIMIT ? OFFSET ?");
 $stmt->bind_param("ii", $limit, $orphanOffset);
 $stmt->execute();
 $orphanOrders = $stmt->get_result();

@@ -59,29 +59,30 @@ if(!function_exists('v2raystore_pro_ensure_schema')){
 function v2raystore_pro_ensure_schema(){
     global $connection;
     static $done = false;
-    if($done) return;
+    if($done || v2raystore_schemaPatchDone('PRO_SCHEMA_FAST_V1')) return;
+    $ok = true;
     $done = true;
-    v2raystore_pro_add_column_if_missing('users', 'last_join_state', "varchar(20) DEFAULT NULL");
-    v2raystore_pro_add_column_if_missing('users', 'last_channel_leave_notice', "int(11) NOT NULL DEFAULT 0");
-    v2raystore_pro_add_column_if_missing('pays', 'wallet_quote', "int(11) NOT NULL DEFAULT 0");
-    v2raystore_pro_add_column_if_missing('pays', 'wallet_used', "int(11) NOT NULL DEFAULT 0");
-    v2raystore_pro_add_column_if_missing('pays', 'pay_amount_original', "int(11) NOT NULL DEFAULT 0");
-    v2raystore_pro_add_column_if_missing('pays', 'cart_random_amount', "int(11) NOT NULL DEFAULT 0");
-    v2raystore_pro_add_column_if_missing('send_list', 'pin_after_send', "tinyint(1) NOT NULL DEFAULT 0");
-    v2raystore_pro_add_column_if_missing('send_list', 'pin_title', "varchar(255) DEFAULT NULL");
-    v2raystore_pro_add_column_if_missing('server_config', 'cookie', "text DEFAULT NULL");
-    v2raystore_pro_add_column_if_missing('server_config', 'cookie_expire', "int(11) NOT NULL DEFAULT 0");
-    v2raystore_pro_add_column_if_missing('orders_list', 'last_online_at', "int(11) NOT NULL DEFAULT 0");
-    v2raystore_pro_add_column_if_missing('orders_list', 'last_online_state', "varchar(20) DEFAULT NULL");
-    v2raystore_pro_add_column_if_missing('orders_list', 'last_online_text', "varchar(100) DEFAULT NULL");
-    v2raystore_pro_add_column_if_missing('orders_list', 'last_online_checked_at', "int(11) NOT NULL DEFAULT 0");
+    $ok = v2raystore_pro_add_column_if_missing('users', 'last_join_state', "varchar(20) DEFAULT NULL") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('users', 'last_channel_leave_notice', "int(11) NOT NULL DEFAULT 0") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('pays', 'wallet_quote', "int(11) NOT NULL DEFAULT 0") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('pays', 'wallet_used', "int(11) NOT NULL DEFAULT 0") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('pays', 'pay_amount_original', "int(11) NOT NULL DEFAULT 0") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('pays', 'cart_random_amount', "int(11) NOT NULL DEFAULT 0") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('send_list', 'pin_after_send', "tinyint(1) NOT NULL DEFAULT 0") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('send_list', 'pin_title', "varchar(255) DEFAULT NULL") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('server_config', 'cookie', "text DEFAULT NULL") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('server_config', 'cookie_expire', "int(11) NOT NULL DEFAULT 0") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('orders_list', 'last_online_at', "int(11) NOT NULL DEFAULT 0") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('orders_list', 'last_online_state', "varchar(20) DEFAULT NULL") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('orders_list', 'last_online_text', "varchar(100) DEFAULT NULL") && $ok;
+    $ok = v2raystore_pro_add_column_if_missing('orders_list', 'last_online_checked_at', "int(11) NOT NULL DEFAULT 0") && $ok;
     // نسخه قبلی فیکس، در بعضی پنل‌ها صرفاً با پیدا شدن ایمیل، همه کانفیگ‌ها را آنلاین cache می‌کرد.
     // این cache اشتباه یک‌بار پاک می‌شود تا وضعیت واقعی دوباره از خود پنل خوانده شود.
     if(v2raystore_pro_setting('LAST_ONLINE_ONLINE_CACHE_RESET_V2', '') !== 'done'){
         @$connection->query("UPDATE `orders_list` SET `last_online_state`='unknown', `last_online_text`='نامشخص / ثبت نشده', `last_online_checked_at`=0 WHERE `last_online_state`='online'");
         v2raystore_pro_set_setting('LAST_ONLINE_ONLINE_CACHE_RESET_V2', 'done');
     }
-    @$connection->query("CREATE TABLE IF NOT EXISTS `broadcast_pins` (
+    $pins = @$connection->query("CREATE TABLE IF NOT EXISTS `broadcast_pins` (
         `id` int(11) NOT NULL AUTO_INCREMENT,
         `send_id` int(11) NOT NULL DEFAULT 0,
         `user_id` bigint(20) NOT NULL DEFAULT 0,
@@ -95,6 +96,7 @@ function v2raystore_pro_ensure_schema(){
         KEY `send_id` (`send_id`),
         KEY `unpinned` (`unpinned`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;");
+    if($ok && $pins)v2raystore_markSchemaPatchDone('PRO_SCHEMA_FAST_V1');
 }}
 v2raystore_pro_ensure_schema();
 

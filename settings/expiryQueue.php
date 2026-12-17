@@ -8,14 +8,19 @@ function eqSql($sql,...$args){
 }
 function eqInit(){
     global $connection;
+    if(v2raystore_schemaPatchDone('EXPIRY_RUNTIME_V2'))return;
     foreach([
+    "CREATE TABLE IF NOT EXISTS expiry_runtime (id INT PRIMARY KEY,started BIGINT NOT NULL,tick BIGINT DEFAULT 0) ENGINE=InnoDB",
+    "INSERT IGNORE INTO expiry_runtime(id,started) VALUES(1,UNIX_TIMESTAMP())",
+    "CREATE TABLE IF NOT EXISTS expiry_health (sid INT PRIMARY KEY,generation BIGINT,stamp BIGINT,checked INT,missing INT,failed INT,fallback_id BIGINT DEFAULT 0) ENGINE=InnoDB",
     "CREATE TABLE IF NOT EXISTS expiry_policy (id INT PRIMARY KEY, enabled TINYINT DEFAULT 0, grace INT DEFAULT 7, generation BIGINT DEFAULT 0, scan_id BIGINT DEFAULT 0) ENGINE=InnoDB",
     "INSERT IGNORE INTO expiry_policy(id) VALUES(1)",
     "CREATE TABLE IF NOT EXISTS expiry_watch (oid BIGINT PRIMARY KEY, fingerprint CHAR(64),generation BIGINT,phase VARCHAR(16),ended BIGINT,reason VARCHAR(20),quota BIGINT,expiry BIGINT,used BIGINT,mail TEXT,notice TEXT,next_try BIGINT DEFAULT 0,INDEX(phase,ended)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
     "CREATE TABLE IF NOT EXISTS expiry_outbox (id BIGINT AUTO_INCREMENT PRIMARY KEY,body TEXT,due BIGINT DEFAULT 0,INDEX(due)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
     ] as $sql)if(!$connection->query($sql))throw new RuntimeException('Expiry schema failure');
+    v2raystore_markSchemaPatchDone('EXPIRY_RUNTIME_V2');
 }
-function eqPolicy(){return eqSql('SELECT * FROM expiry_policy WHERE id=1')->fetch_assoc();}
+function eqPolicy(){return eqSql('SELECT p.*,r.started,r.tick FROM expiry_policy p JOIN expiry_runtime r ON r.id=p.id WHERE p.id=1')->fetch_assoc();}
 function eqDate($t){return $t>0?jdate('Y/m/d H:i:s',$t,'','Asia/Tehran'):'نامحدود';}
 function eqReason($r){return ['both'=>'اتمام حجم و زمان','time'=>'اتمام زمان','volume'=>'اتمام حجم'][$r]??'نامشخص';}
 function eqClock($v,$now){
@@ -23,40 +28,93 @@ function eqClock($v,$now){
     $vol=$v['quota']>0 && $v['used']>=$v['quota'];
     return $time?($vol?'both':'time'):($vol?'volume':'');
 }
-function eqMenuPage($page=0){
+function eqMenuPage($page=0,$outside=false){
     $p=eqPolicy();$on=$p['enabled'];$days=(int)$p['grace'];
-    $where=" FROM expiry_watch w JOIN orders_list o ON o.id=w.oid WHERE w.phase IN ('queued','checking') AND o.status=1";
-    $n=(int)eqSql('SELECT COUNT(*)'.$where)->fetch_row()[0];
+    $join=" FROM expiry_watch w JOIN orders_list o ON o.id=w.oid WHERE o.status=1 AND ";
+    $queued=$join."w.phase IN ('queued','checking')";
+    $excluded=$join."w.phase='excluded' AND w.generation=".(int)$p['generation'];
+    $count=(int)eqSql('SELECT COUNT(*)'.$queued)->fetch_row()[0];
+    $old=(int)eqSql('SELECT COUNT(*)'.$excluded)->fetch_row()[0];
+    $n=$outside?$old:$count;
     $last=max(0,(int)ceil($n/5)-1);$page=min($last,max(0,$page));$off=$page*5;
-    $text="<b>🗑 حذف خودکار کانفیگ</b>\n".($on?'🟢 فعال':'🔴 غیرفعال')." • مهلت: $days روز از اتمام\nتغییر مهلت برای کل صف اعمال می‌شود. فقط سرویس‌هایی که بعد از شروع پایش تمام شوند وارد صف می‌شوند.\n\n<b>در صف: $n</b>";
-    $q=eqSql("SELECT w.*,o.remark".$where." ORDER BY ended,oid LIMIT 5 OFFSET $off");
-    while($w=$q->fetch_assoc()){
-        $text.="\n\n🔹 <code>".v2raystore_h($w['remark'])."</code> • #".$w['oid']."\n".eqReason($w['reason'])." • ".eqDate($w['ended'])."\n".($w['phase']==='checking'?'در انتظار تأیید حذف پنل':'موعد حذف: '.eqDate($w['ended']+$days*86400));
+    $text="<b>🗑 حذف خودکار کانفیگ</b>\n".($on?'🟢 فعال':'🔴 غیرفعال')." • مهلت: $days روز از اتمام";
+    if(!$on)$text.="\nپایش و حذف متوقف است. موارد صف حفظ شده‌اند.";
+    else{
+        $text.="\nشروع پایش این دوره: ".eqDate($p['started']);
+        $age=time()-max($p['started'],$p['tick']);
+        if($age>180)$text.="\n⚠️ پایش اجرا نشده یا متوقف است. کرون cleanOldConfigsWorker.php را بررسی کنید.";
+        elseif(!$p['tick'])$text.="\n⏳ در انتظار اولین اجرای پایش";
+        else $text.="\nآخرین اجرای پایش: ".eqDate($p['tick']);
+        $h=eqSql("SELECT COUNT(*) total,COUNT(h.sid) scanned,SUM(h.checked) seen,SUM(h.missing) missing,
+            GROUP_CONCAT(IF(h.failed=1,s.id,NULL)) failed,MIN(h.stamp) oldest
+            FROM server_config s LEFT JOIN expiry_health h ON h.sid=s.id AND h.generation=?
+            WHERE s.type='sanaei_new' AND EXISTS(SELECT 1 FROM orders_list o WHERE o.server_id=s.id AND o.status=1)",$p['generation'])->fetch_assoc();
+        if(!$h['total'])$text.="\nسفارش فعال روی سرور 3x-ui جدید پیدا نشد.";
+        else{
+            $text.="\nسرورهای بررسی‌شده: ".$h['scanned']." از ".$h['total']." • کانفیگ‌های شناسایی‌شده: ".(int)$h['seen'];
+            if($h['failed'])$text.="\n⚠️ خطای دریافت یا پردازش اطلاعات سرور: ".substr($h['failed'],0,100);
+            if($h['missing'])$text.="\n⚠️ شناسه یا اطلاعات مصرف نامعتبر: ".$h['missing'];
+            if($h['oldest'] && $h['oldest']<time()-300)$text.="\n⚠️ اطلاعات بعضی سرورها به‌روز نیست.";
+        }
     }
-    $rows=[[['text'=>$on?'🔴 غیرفعال کردن':'🟢 فعال کردن','callback_data'=>'cleanOldConfigsSwitch'.($on?0:1),'style'=>$on?'danger':'success'],['text'=>'⏱ تغییر مهلت','callback_data'=>'cleanOldConfigsSetDays']]];
+    $text.=$outside?"\n\n<b>خارج از صف حذف: $old</b>\nاتمام قبل از پایش بوده یا زمان آن تأیید نشده است. این موارد حذف نمی‌شوند.":"\n\n<b>در صف حذف: $count</b> • خارج از صف: $old\nتغییر مهلت برای کل صف اعمال می‌شود.";
+    $q=eqSql("SELECT w.*,o.remark".($outside?$excluded:$queued)." ORDER BY ended,oid LIMIT 5 OFFSET $off");
+    while($w=$q->fetch_assoc()){
+        $text.="\n\n🔹 <code>".v2raystore_h($w['mail']?:$w['remark'])."</code> • #".$w['oid']."\n".eqReason($w['reason']);
+        if(!$outside)$text.=" • ".eqDate($w['ended'])."\n".($w['phase']==='checking'?'در انتظار تأیید حذف پنل':'موعد حذف: '.eqDate($w['ended']+$days*86400));
+        elseif($w['expiry']>0)$text.=" • انقضا: ".eqDate($w['expiry']);
+    }
+    $rows=[];
+    if(!$outside)$rows[]=[['text'=>$on?'🔴 غیرفعال کردن':'🟢 فعال کردن','callback_data'=>'cleanOldConfigsSwitch'.($on?0:1),'style'=>$on?'danger':'success'],['text'=>'⏱ تغییر مهلت','callback_data'=>'cleanOldConfigsSetDays']];
+    $prefix=$outside?'cleanOldConfigsExcluded':'cleanOldConfigsPage';
     $nav=[];
-    if($page)$nav[]=['text'=>'صفحه قبل','callback_data'=>'cleanOldConfigsPage'.($page-1)];
-    if($page<$last)$nav[]=['text'=>'صفحه بعد','callback_data'=>'cleanOldConfigsPage'.($page+1)];
+    if($page)$nav[]=['text'=>'صفحه قبل','callback_data'=>$prefix.($page-1)];
+    if($page<$last)$nav[]=['text'=>'صفحه بعد','callback_data'=>$prefix.($page+1)];
     if($nav)$rows[]=$nav;
-    $rows[]=[['text'=>'🔄 تازه‌سازی','callback_data'=>'cleanOldConfigsPage'.$page],['text'=>'⬅️ بازگشت','callback_data'=>'adminConfigsMenu']];
+    if(!$outside && $old)$rows[]=[['text'=>"🔎 خارج از صف حذف ($old)",'callback_data'=>'cleanOldConfigsExcluded0']];
+    $rows[]=[['text'=>'🔄 تازه‌سازی','callback_data'=>$prefix.$page],['text'=>'⬅️ بازگشت','callback_data'=>$outside?'cleanOldConfigsMenu':'adminConfigsMenu']];
     return [$text,json_encode(['inline_keyboard'=>$rows],JSON_UNESCAPED_UNICODE)];
+}
+function eqSwitch($on){
+    global $connection;
+    $connection->begin_transaction();
+    try{
+        if(eqSql('UPDATE expiry_policy SET enabled=?, generation=generation+1, scan_id=0 WHERE id=1 AND enabled<>?',$on,$on)){
+            eqSql('UPDATE expiry_runtime SET started=?,tick=0 WHERE id=1',time());
+        }
+        $connection->commit();
+    }catch(Throwable $e){$connection->rollback();throw $e;}
+}
+function eqAck(){
+    global $callbackId;
+    if(empty($callbackId))return;
+    if(defined('V2RAYSTORE_ORDER_WEBHOOK') && PHP_SAPI!=='cli' && !headers_sent()){
+        header('Content-Type: application/json');
+        echo json_encode(['method'=>'answerCallbackQuery','callback_query_id'=>(string)$callbackId]);
+    }else bot('answerCallbackQuery',['callback_query_id'=>$callbackId,'_timeout'=>3]);
 }
 function expiryMenu($cb,$text,$step,$mid){
     $input=$step==='cleanOldConfigsSetDays' && !$cb;
     if(!$input && !str_starts_with((string)$cb,'cleanOldConfigs'))return false;
-    eqInit();$page=0;
+    eqInit();$page=0;$outside=false;
     if($input){
         $n=strtr(trim($text),array_combine(preg_split('//u','۰۱۲۳۴۵۶۷۸۹',-1,PREG_SPLIT_NO_EMPTY),range(0,9)));
         if(!preg_match('/^[1-9][0-9]{0,3}$/D',$n)||$n>3650){sendMessage('عدد صحیح بین ۱ تا ۳۶۵۰ بفرستید.',eqCancel());return true;}
         eqSql('UPDATE expiry_policy SET grace=? WHERE id=1',$n);
     }elseif($cb==='cleanOldConfigsSetDays'){
         setUser('cleanOldConfigsSetDays');
-        sendMessage('چند روز بعد از اتمام حذف شود؟ عدد ۱ تا ۳۶۵۰ بفرستید. با کاهش مهلت، موارد سررسیدشده در اجرای بعدی حذف می‌شوند.',eqCancel());return true;
+        sendMessage('چند روز بعد از اتمام حذف شود؟ عدد ۱ تا ۳۶۵۰ بفرستید. با کاهش مهلت، موارد سررسیدشده در اجرای بعدی حذف می‌شوند.',eqCancel());eqAck();return true;
     }elseif(preg_match('/^cleanOldConfigsSwitch([01])$/D',$cb,$m)){
-        eqSql('UPDATE expiry_policy SET enabled=?,generation=generation+1,scan_id=0 WHERE id=1 AND enabled<>?',$m[1],$m[1]);
+        eqSwitch((int)$m[1]);
+    }elseif(preg_match('/^cleanOldConfigsExcluded([0-9]+)$/D',$cb,$m)){
+        $outside=true;$page=(int)$m[1];
     }elseif(preg_match('/^cleanOldConfigsPage(\d+)$/D',$cb,$m))$page=(int)$m[1];
-    setUser();[$msg,$keys]=eqMenuPage($page);
-    if($input)sendMessage($msg,$keys,'HTML');else editText($mid,$msg,$keys,'HTML');
+    setUser();[$msg,$keys]=eqMenuPage($page,$outside);
+    if($input)sendMessage($msg,$keys,'HTML');else{
+        $result=editText($mid,$msg,$keys,'HTML');
+        if(empty($result->ok) && !str_contains(strtolower($result->description??''),'not modified'))sendMessage($msg,$keys,'HTML');
+        eqAck();
+    }
     return true;
 }
 function eqCancel(){return json_encode(['inline_keyboard'=>[[['text'=>'❌ لغو','callback_data'=>'cleanOldConfigsMenu','style'=>'danger']]]]);}
@@ -67,25 +125,71 @@ function eqMatch($o,$c){
     $id=(string)$o['uuid'];
     return $id!=='' && $id!=='0' && in_array($id,[$c['uuid']??null,$c['password']??null],true);
 }
+// Both the list and the single-client API are authoritative only with a
+// credential match. Never treat a missing quota or usage as unlimited.
+function eqNumber($value){
+    if(is_int($value))return $value;
+    if(!is_string($value)||!preg_match('/^-?[0-9]+$/D',$value))return null;
+    return (string)(int)$value===$value?(int)$value:null;
+}
+function eqValues($d){
+    $c=$d['client']??$d;
+    if(!is_array($c)||empty($c['email']))return null;
+    $quota=eqNumber($c['totalGB']??$c['total_gb']??null);
+    $expiry=eqNumber($c['expiryTime']??$c['expiry_time']??null);
+    $used=eqNumber($d['usedTraffic']??$d['used_traffic']??null);
+    if($used===null){
+        $t=$d['traffic']??null;
+        $up=eqNumber($t['up']??null);$down=eqNumber($t['down']??null);
+        if($up===null||$down===null||$up<0||$down<0||($t['email']??$c['email'])!==$c['email'])return null;
+        $used=$up+$down;
+    }
+    if($quota===null||$expiry===null||$quota<0||$used<0||!is_int($used))return null;
+    return ['quota'=>$quota,'used'=>$used,'expiry'=>v2raystore_panelExpiryToSeconds($expiry),
+        'mail'=>$c['email'],'created'=>v2raystore_panelExpiryToSeconds(eqNumber($c['createdAt']??null)),
+        'enabled'=>$c['enable']??null];
+}
+function eqIndex($server){
+    $r=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/list');
+    if(($r['success']??false)!==true || !is_array($r['obj']??null)||!array_is_list($r['obj']))return null;
+    $index=[];$names=[];$ambiguous=[];
+    foreach($r['obj'] as $row){
+        $c=$row['client']??$row;
+        if(!is_array($c)||empty($c['email'])||isset($names[$c['email']]))return null;
+        $names[$c['email']]=true;
+        $v=eqValues($row)??['mail'=>$c['email']];
+        foreach(array_unique([$c['uuid']??'',$c['password']??'']) as $id){
+            if($id===''||$id==='0'||!is_string($id))continue;
+            // Do not let a unique UUID mask a password shared with another client.
+            if(isset($index[$id])){
+                $ambiguous[$index[$id]['mail']]=true;
+                $ambiguous[$c['email']]=true;
+            }else $index[$id]=$v;
+        }
+    }
+    if($ambiguous)foreach($index as $id=>$v)if(isset($ambiguous[$v['mail']]))$index[$id]=false;
+    return $index;
+}
 function eqRead($o,$server,$mail){
     $r=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/get/'.rawurlencode($mail));
     $d=$r['obj']??[];$c=$d['client']??[];
     if(($r['success']??false)!==true || ($c['email']??null)!==$mail || !eqMatch($o,$c))return null;
-    $quota=$c['totalGB']??null;$used=$d['usedTraffic']??null;$expiry=$c['expiryTime']??null;
-    foreach([$quota,$used,$expiry] as $x)if(!is_int($x)&&!(is_string($x)&&preg_match('/^-?[0-9]+$/D',$x)))return null;
-    if($used<0||$quota<0)return null;
-    return ['quota'=>(int)$quota,'used'=>(int)$used,'expiry'=>v2raystore_panelExpiryToSeconds($expiry),'mail'=>$mail];
+    return eqValues($d);
 }
-function eqObserve($old,$v,$now,$generation){
+function eqObserve($old,$v,$now,$generation,$started=0){
     $reason=eqClock($v,$now);
     if(!$reason)return ['live',0,''];
     $phase=$old['phase']??'';
     $queued=$phase==='queued';
     $armed=$phase==='live' && (int)$old['generation']===$generation;
-    if(!$armed && !$queued)return ['excluded',0,''];
+    // First read after activation: an exact new deadline or a newly created
+    // client is evidence. A previously depleted client is never backfilled.
+    $new=$started>0 && ($v['created']??0)>$started && $v['created']<=$now && (!$v['expiry'] || $v['expiry']>$started);
+    $recent=$started>0 && $reason==='time' && $v['expiry']>$started;
+    if(!$armed && !$queued && ($phase==='excluded'||(!$new&&!$recent)))return ['excluded',0,$reason];
     $changed=$queued && ($old['quota']!=$v['quota']||$old['expiry']!=$v['expiry']||$v['used']<$old['used']);
     $ended=$queued&&!$changed?(int)$old['ended']:$now;
-    if(!$queued && $reason==='time' && $old['expiry']==$v['expiry'])$ended=$v['expiry'];
+    if(!$queued && $reason==='time' && ($recent || ($armed && $old['expiry']==$v['expiry'])))$ended=$v['expiry'];
     return ['queued',$ended,$reason];
 }
 function eqReport($o,$v,$w,$now){
@@ -113,52 +217,38 @@ function eqFinish($o,$server,$w){
         $connection->commit();
     }catch(Throwable $e){$connection->rollback();throw $e;}
 }
-function eqCheck($id){
-    $lock=v2safeLock($id);if(!$lock)return;
-    $p=eqPolicy();if(!$p['enabled'])return;
-    $o=v2safeOrder($id);
-    if(!$o||$o['status']!=1){eqSql('DELETE FROM expiry_watch WHERE oid=?',$id);return;}
-    if((int)$o['amount']<=0 && v2raystore_getTestAccountAutoDeleteState()!=='on'){
-        eqSql('DELETE FROM expiry_watch WHERE oid=?',$id);return;
-    }
-    $server=v2raystore_orderServerConfig($o['server_id']);
-    if(($server['type']??'')!=='sanaei_new')return;
-    $fp=eqFingerprint($o,$server);
+function eqDeleteIfDue($id,$p){
     $w=eqSql('SELECT * FROM expiry_watch WHERE oid=?',$id)->fetch_assoc();
-    if($w && $w['fingerprint']!==$fp){eqSql('DELETE FROM expiry_watch WHERE oid=?',$id);$w=null;}
-    if(($w['phase']??'')==='checking'){
-        if($w['next_try']<=time()){
-            eqSql('UPDATE expiry_watch SET next_try=? WHERE oid=?',time()+300,$id);
-            $again=eqRead($o,$server,$w['mail']);
-            if($again){
-                if(!eqClock($again,time()))eqSql('DELETE FROM expiry_watch WHERE oid=?',$id);
-                elseif($again['quota']!=$w['quota']||$again['expiry']!=$w['expiry']||$again['used']<$w['used'])
-                    eqSql('DELETE FROM expiry_watch WHERE oid=?',$id);
-                else eqSql("UPDATE expiry_watch SET phase='queued' WHERE oid=?",$id);
-            }else eqFinish($o,$server,$w);
-        }
+    $o=eqSql('SELECT o.*,sp.price plan_price FROM orders_list o LEFT JOIN server_plans sp ON sp.id=o.fileid WHERE o.id=?',$id)->fetch_assoc();
+    if(!$w||!$o||$o['status']!=1||!in_array($w['phase'],['checking','queued'],true))return;
+    if(eqTest($o) && v2raystore_getTestAccountAutoDeleteState()!=='on')return;
+    $server=v2raystore_orderServerConfig($o['server_id']);
+    if(($server['type']??'')!=='sanaei_new'||eqFingerprint($o,$server)!==$w['fingerprint'])return;
+    if(eqSql('SELECT COUNT(*) FROM orders_list WHERE server_id=? AND BINARY uuid=? AND status=1',$o['server_id'],$o['uuid'])->fetch_row()[0]!=1)return;
+    if($w['phase']==='checking'){
+        $again=eqRead($o,$server,$w['mail']);
+        if(!$again){eqFinish($o,$server,$w);return;}
+        if(!eqClock($again,time())||$again['quota']!=$w['quota']||$again['expiry']!=$w['expiry']||$again['used']<$w['used']){
+            eqSql('DELETE FROM expiry_watch WHERE oid=?',$id);
+        }else eqSql("UPDATE expiry_watch SET phase='queued',next_try=? WHERE oid=?",time()+300,$id);
         return;
     }
-    if(($w['next_try']??0)>time())return;
-    $mail=$w['mail']??$o['remark'];if(!$mail)return;
-    $v=eqRead($o,$server,$mail);
-    if(!$v){
-        $identity=v2id_resolve($o['server_id'],$o['uuid'],$o['remark'],null,$server);
-        if(!$identity||$identity['email']===$mail)return;
-        $v=eqRead($o,$server,$identity['email']);if(!$v)return;
+    if($w['generation']!=$p['generation'] || !$w['ended'])return;
+    $index=eqIndex($server);
+    if(($index[$o['uuid']]['mail']??'')!==$w['mail'])return;
+    $keys=eqSql('SELECT uuid FROM orders_list WHERE server_id=? AND status=1 AND id<>?',$o['server_id'],$id);
+    while($other=$keys->fetch_assoc()){
+        if(($index[$other['uuid']]['mail']??null)===$w['mail'])return;
     }
-    $now=time();[$phase,$ended,$why]=eqObserve($w,$v,$now,(int)$p['generation']);
-    eqSql('REPLACE INTO expiry_watch(oid,fingerprint,generation,phase,ended,reason,quota,expiry,used,mail) VALUES(?,?,?,?,?,?,?,?,?,?)',$id,$fp,$p['generation'],$phase,$ended,$why,$v['quota'],$v['expiry'],$v['used'],$v['mail']);
-    if($phase!=='queued'||$now<$ended+86400*$p['grace'])return;
-    $fresh=eqRead($o,$server,$v['mail']);
-    if(!$fresh||$fresh['quota']!==$v['quota']||$fresh['expiry']!==$v['expiry']||$fresh['used']<$v['used']||eqClock($fresh,time())!==$why)return;
-    $latest=eqPolicy();
-    if(!$latest['enabled']||$latest['generation']!=$p['generation']||time()<$ended+86400*$latest['grace'])return;
+    $fresh=eqRead($o,$server,$w['mail']);
+    if(!$fresh||$fresh['quota']!=$w['quota']||$fresh['expiry']!=$w['expiry']||$fresh['used']<$w['used']||eqClock($fresh,time())!==$w['reason'])return;
     $current=v2safeOrder($id);
-    if(!$current||$current['status']!=1||eqFingerprint($current,$server)!==$fp)return;
-    $w=['mail'=>$fresh['mail'],'reason'=>$why,'ended'=>$ended];
+    if(!$current||$current['status']!=1||eqFingerprint($current,$server)!==$w['fingerprint'])return;
     $w['notice']=eqReport($o,$fresh,$w,time());
-    if(eqSql("UPDATE expiry_watch SET phase='checking',notice=?,next_try=? WHERE oid=? AND phase='queued'",$w['notice'],time()+120,$id)!==1)return;
+    // Atomically recheck the switch and current grace just before the POST.
+    if(eqSql("UPDATE expiry_watch w JOIN expiry_policy p ON p.id=1 SET w.phase='checking',w.notice=?,w.next_try=?
+        WHERE w.oid=? AND w.phase='queued' AND p.enabled=1 AND p.generation=? AND w.ended+86400*p.grace<=?",
+        $w['notice'],time()+120,$id,$p['generation'],time())!==1)return;
     $r=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/del/'.rawurlencode($fresh['mail']),'POST');
     if(($r['success']??null)===false){
         eqSql("UPDATE expiry_watch SET phase='queued',next_try=? WHERE oid=?",time()+300,$id);return;
@@ -166,8 +256,9 @@ function eqCheck($id){
     eqFinish($o,$server,$w);
 }
 function eqFlush(){
-    $chat=v2raystore_getIncomeReportChatId();if(!$chat)return;
     $q=eqSql('SELECT * FROM expiry_outbox WHERE due<=? ORDER BY id LIMIT 5',time());
+    if(!$q->num_rows)return;
+    $chat=v2raystore_getIncomeReportChatId();if(!$chat)return;
     while($row=$q->fetch_assoc()){
         $payload=['chat_id'=>$chat,'text'=>$row['body'],'parse_mode'=>'HTML'];
         $topic=(int)(v2raystore_reportTopicStore(true)['cleanup']??0);
@@ -180,22 +271,115 @@ function eqFlush(){
         else eqSql('UPDATE expiry_outbox SET due=? WHERE id=?',time()+max(300,(int)($res->parameters->retry_after??0)),$row['id']);
     }
 }
-function expiryRun(){
+// Do not lock customer orders during routine scans. Only due deletions
+// need the same per-order mutex as renewal; skip busy orders immediately.
+function eqDue($id,$p){
+    $key='rotate_order_'.(int)$id;
+    if(!eqSql('SELECT GET_LOCK(?,0)',$key)->fetch_row()[0])return;
+    try{eqDeleteIfDue($id,$p);}finally{eqSql('SELECT RELEASE_LOCK(?)',$key);}
+}
+function eqStoreBatch(&$records){
+    if(!$records)return;
+    $sql="INSERT INTO expiry_watch(oid,fingerprint,generation,phase,ended,reason,quota,expiry,used,mail) VALUES ".
+        implode(',',array_fill(0,count($records),'(?,?,?,?,?,?,?,?,?,?)')).
+        " ON DUPLICATE KEY UPDATE fingerprint=VALUES(fingerprint),generation=VALUES(generation),
+        phase=VALUES(phase),ended=VALUES(ended),reason=VALUES(reason),quota=VALUES(quota),
+        expiry=VALUES(expiry),used=VALUES(used),mail=VALUES(mail),notice=NULL,next_try=0";
+    eqSql($sql,...array_merge(...$records));
+    $records=[];
+}
+function eqTest($o){
+    return (int)$o['amount']<=0 && empty($o['agent_bought']) && (int)($o['plan_price']??0)===0;
+}
+function eqScanServer($server,$p,$until){
+    $sid=$server['id'];$gen=(int)$p['generation'];
+    $allowTests=v2raystore_getTestAccountAutoDeleteState()==='on';
+    $index=eqIndex($server);
+    if($index===null)return [0,0,1,0];
+    if(eqPolicy()['generation']!=$gen)return [0,0,0,0];
+    $q=eqSql("SELECT o.id,o.server_id,o.userid,o.uuid,o.token,o.date,o.amount,o.agent_bought,sp.price plan_price,
+        w.fingerprint,w.generation,w.phase,w.ended,w.reason,w.quota,w.expiry,w.used,w.mail,w.next_try
+        FROM orders_list o LEFT JOIN server_plans sp ON sp.id=o.fileid LEFT JOIN expiry_watch w ON w.oid=o.id
+        WHERE o.server_id=? AND o.status=1 ORDER BY o.id",$sid);
+    $batch=[];$seen=0;$missing=0;$reads=0;$cursor=0;$now=time();
+    $previous=(int)($server['fallback_id']??0);
+    $duplicates=[];
+    while($o=$q->fetch_assoc()){
+        $mail=$index[$o['uuid']]['mail']??null;
+        if($mail!==null)$duplicates[$mail]=isset($duplicates[$mail]);
+    }
+    if($q->num_rows)$q->data_seek(0);
+    while($o=$q->fetch_assoc()){
+        $id=(int)$o['id'];
+        if(!$allowTests && eqTest($o)){
+            if($o['phase'] && $o['phase']!=='checking')eqSql('DELETE FROM expiry_watch WHERE oid=?',$id);
+            continue;
+        }
+        $v=$index[$o['uuid']]??null;
+        if(!$v||$duplicates[$v['mail']]){$missing++;continue;}
+        // Some panel builds omit traffic for unused clients. Bound detail
+        // reads and advance a per-server cursor so slow records cannot starve others.
+        if(!isset($v['used'])){
+            if($id<=$previous || $reads>=3 || microtime(true)>=$until){$missing++;continue;}
+            $reads++;$cursor=$id;
+            $v=eqRead($o,$server,$v['mail']);
+            if(!$v){$missing++;continue;}
+        }
+        $seen++;
+        $fp=eqFingerprint($o,$server);
+        $w=$fp===$o['fingerprint']?$o:null;
+        if(($w['phase']??'')==='checking')continue;
+        [$phase,$ended,$why]=eqObserve($w,$v,$now,$gen,(int)$p['started']);
+        // Live byte counts change constantly. Persist transitions and limits,
+        // not every packet. Queued usage is kept to detect traffic resets.
+        if($w && $w['generation']==$gen && $phase===$w['phase'] && $ended==$w['ended']
+            && $why===$w['reason'] && $w['mail']===$v['mail'] && $w['quota']==$v['quota']
+            && $w['expiry']==$v['expiry'] && ($phase!=='queued'||$v['used']==$w['used']))continue;
+        $batch[]=[$id,$fp,$gen,$phase,$ended,$why,$v['quota'],$v['expiry'],$v['used'],$v['mail']];
+        if(count($batch)>=100)eqStoreBatch($batch);
+    }
+    eqStoreBatch($batch);
+    return [$seen,$missing,0,$reads>=3||microtime(true)>=$until?$cursor:0];
+}
+function eqScan($p,$until){
+    $gen=$p['generation'];
+    eqSql('UPDATE expiry_runtime r JOIN expiry_policy p ON p.id=r.id SET r.tick=? WHERE p.id=1 AND p.generation=?',time(),$gen);
+    eqSql('DELETE w FROM expiry_watch w LEFT JOIN orders_list o ON o.id=w.oid WHERE o.id IS NULL OR o.status<>1');
+    $servers=eqSql("SELECT s.*,h.fallback_id FROM server_config s
+        LEFT JOIN expiry_health h ON h.sid=s.id AND h.generation=?
+        WHERE s.type='sanaei_new' AND EXISTS(SELECT 1 FROM orders_list o WHERE o.server_id=s.id AND o.status=1)
+        ORDER BY COALESCE(h.stamp,0),s.id",$gen);
+    while($server=$servers->fetch_assoc()){
+        if(eqPolicy()['generation']!=$gen)return;
+        try{[$seen,$missing,$failed,$cursor]=eqScanServer($server,$p,$until);}
+        catch(Throwable $e){$seen=$missing=$cursor=0;$failed=1;}
+        eqSql("REPLACE INTO expiry_health(sid,generation,stamp,checked,missing,failed,fallback_id) VALUES(?,?,?,?,?,?,?)",
+            $server['id'],$gen,time(),$seen,$missing,$failed,$cursor);
+        if(microtime(true)>=$until)break;
+    }
+}
+function expiryRun($fallback=false){
     $key='expiry:'.substr(hash('sha256',__DIR__),0,40);
     if(!eqSql('SELECT GET_LOCK(?,0)',$key)->fetch_row()[0])return;
     try{
         eqInit();$p=eqPolicy();
+        if($fallback && (!$p['enabled'] || $p['tick']>time()-90))return;
         if($p['enabled']){
-            $until=microtime(true)+16;
-            eqSql('DELETE w FROM expiry_watch w LEFT JOIN orders_list o ON o.id=w.oid WHERE o.id IS NULL OR o.status<>1');
-            $rows=eqSql("SELECT o.id FROM orders_list o JOIN server_config s ON s.id=o.server_id WHERE o.status=1 AND s.type='sanaei_new' AND o.id>? ORDER BY o.id LIMIT 60",$p['scan_id']);
-            $last=0;
-            while($row=$rows->fetch_assoc()){
-                $last=(int)$row['id'];
-                try{eqCheck($last);}catch(Throwable $e){error_log('Expiry check failed: '.$last.' code '.$e->getCode());}
+            $until=microtime(true)+15;
+            eqScan($p,$until);
+            // Fair rotation after a timeout, even if a panel is unreachable.
+            $q=eqSql("SELECT w.oid FROM expiry_watch w JOIN orders_list o ON o.id=w.oid
+                JOIN expiry_health h ON h.sid=o.server_id AND h.generation=? AND h.failed=0
+                WHERE w.next_try<=? AND (w.phase='checking' OR (w.phase='queued' AND w.ended>0 AND w.ended<=?))
+                ORDER BY w.next_try,w.ended,w.oid LIMIT 5",$p['generation'],time(),time()-86400*$p['grace']);
+            while($row=$q->fetch_assoc()){
+                if(eqPolicy()['generation']!=$p['generation'])break;
+                eqSql("UPDATE expiry_watch SET next_try=? WHERE oid=?",time()+60,$row['oid']);
+                try{eqDue($row['oid'],$p);}catch(Throwable $e){
+                    eqSql("UPDATE expiry_watch SET next_try=? WHERE oid=?",time()+300,$row['oid']);
+                }
                 if(microtime(true)>=$until)break;
             }
-            eqSql('UPDATE expiry_policy SET scan_id=? WHERE id=1 AND generation=?',$last,$p['generation']);
         }
         eqFlush();
     }finally{eqSql('SELECT RELEASE_LOCK(?)',$key);}
