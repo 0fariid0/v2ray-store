@@ -673,7 +673,8 @@ function v2seg_dashboardKeys($g){
         if($g==='legacy')$items=v2raystore_adminMenuTree()['LegacyDashboard'][2];
         else $items=[
             ['👤 مدیریت کاربر','adminUserOperationsMenu'],['🤝 مدیریت نمایندگی','adminAgentsMenu'],
-            ['🧾 مدیریت سرویس','adminConfigsMenu'],['💳 پرداخت مشتریان جدید','cgNewPayments'],
+            ['🔎 کانفیگ و سرویس','adminConfigsMenu'],['👛 کیف پول','adminWalletMenu'],
+            ['💳 کارت و پرداخت','cgNewPayments'],['🛍 خریداران و انتقال','cgBuyers_0'],
             ['📊 آمار و گزارش‌ها','cgNewReports'],['📨 پیام و فوروارد','cgBroadcast_new'],
             ['⚙️ تنظیمات مشتریان جدید','customerGroupsMenu'],['👥 فهرست مشتریان','cgCustomers_new_0']
         ];

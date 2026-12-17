@@ -45,18 +45,18 @@ function v2raystore_adminMenuTree(){
     $tree = [
         'Main'=>['👥 انتخاب بخش مدیریت','mainMenu',[[
             '👤 مشتریان قدیمی','cgManage_legacy'],['🆕 مشتریان جدید','cgManage_new']]],
-        'LegacyDashboard'=>['🧭 مدیریت ربات', 'adminMainMenu', [
-            ['👤 کاربران','adminUserOperationsMenu'], ['🤝 نمایندگان','adminAgentsMenu'],
-            ['🔎 سرویس و کانفیگ','adminConfigsMenu'], ['🖥 سرورها و پلن‌ها','adminSalesMenu'],
-            ['💳 کارت و پرداخت','adminPaymentsMenu'], ['👛 کیف پول','adminWalletMenu'],
-            ['📊 آمار و تراکنش‌ها','adminReportsMenu'], ['📨 پیام و پشتیبانی','adminMessagesMenu'],
-            ['📝 متن و آموزش','adminContentMenu'], ['🔐 ورود و عضویت','adminAccessMenu'],
-            ['⚙️ تنظیمات ربات','adminSettingsMenu'], ['⚡ ابزارهای پرکاربرد','adminQuickMenu']]],
+        'LegacyDashboard'=>['🧭 مدیریت ربات','adminMainMenu',[
+            ['⚡ دسترسی سریع','adminQuickMenu'],['📊 آمار و تراکنش‌ها','adminReportsMenu'],
+            ['👤 مدیریت کاربران','adminUserOperationsMenu'],['🤝 نمایندگان','adminAgentsMenu'],
+            ['🔎 کانفیگ و تمدید','adminConfigsMenu'],['🧾 رسید و تأیید سفارش','adminPaymentChecksMenu'],
+            ['🖥 سرورها و فروش','adminSalesMenu'],['📦 پلن و دسته‌بندی','adminCatalogMenu'],
+            ['💳 کارت و درگاه','adminPaymentsMenu'],['👛 کیف پول','adminWalletMenu'],
+            ['🎁 تخفیف و دعوت','adminMarketingMenu'],['🔐 ورود و عضویت','adminAccessMenu'],
+            ['📣 پیام و پشتیبانی','adminMessagesMenu'],['📚 متن و آموزش','adminContentMenu'],
+            ['💾 بکاپ و گزارش گروه','adminArchiveMenu'],['⚙️ تنظیمات ربات','adminSettingsMenu']]],
         'Reports'=>['📊 آمار و تراکنش‌ها','adminMainMenu',[
-            ['📊 خلاصه مشتریان قدیمی','cgStats_legacy'],
-            ['📅 گزارش ماهانه','monthlyReportMenu_summary_cg_legacy'],['🧾 تراکنش‌های روزانه','monthlyReportMenu_day_cg_legacy'],
-            ['📈 آمار کلی ربات','botReports'],['📊 گزارش‌های کانال','reportChannelSettingsMenu'],
-            ['⏱ فاصله گزارش درآمد','editRewardTime']]],
+            ['📈 آمار کلی ربات','botReports'],['👥 آمار مشتریان قدیمی','cgStats_legacy'],
+            ['📅 گزارش ماهانه','monthlyReportMenu_summary_cg_legacy'],['🧾 تراکنش‌های روزانه','monthlyReportMenu_day_cg_legacy']]],
         'Configs'=>['🧾 مدیریت سرویس‌ها','adminMainMenu',[
             ['🔎 جستجوی کانفیگ','searchUsersConfig'],['➕ ساخت و ثبت سرویس','adminConfigCreateMenu'],
             ['♻️ بروزرسانی و انتقال','adminConfigUpdateMenu'],['🧪 اکانت‌های تست','testAccountManagement'],
@@ -66,33 +66,31 @@ function v2raystore_adminMenuTree(){
             ['➕ ثبت کانفیگ کاربر','manualAttachConfig'],['📦 ساخت چند اکانت','createMultipleAccounts']]],
         'ConfigUpdate'=>['♻️ بروزرسانی و انتقال','adminConfigsMenu',[
             ['♻️ آپدیت کانفیگ‌ها','updateConfigsMenu'],['🔁 انتقال بین اینباندها','inboundMoveMenu']]],
-        'Sales'=>['🖥 سرورها و پلن‌ها','adminMainMenu',[
-            ['🖥 مدیریت سرورها','serversSetting'],['📦 پلن‌ها و دسته‌بندی‌ها','adminCatalogMenu'],
-            ['🏷 کدهای تخفیف','discount_codes'],['🛒 تنظیمات فروش','botSettingsSales']]],
-        'Catalog'=>['📦 پلن‌ها و دسته‌بندی‌ها','adminSalesMenu',[
+        'Sales'=>['🖥 سرورها و فروش','adminMainMenu',[
+            ['🖥 مدیریت سرورها','serversSetting'],['🛒 قوانین فروش','botSettingsSales']]],
+        'Catalog'=>['📦 پلن‌ها و دسته‌بندی‌ها','adminMainMenu',[
             ['📦 مدیریت پلن‌ها','backplan'],['🗂 مدیریت دسته‌بندی‌ها','categoriesSetting']]],
-        'Payments'=>['💳 کارت و پرداخت','adminMainMenu',[
-            ['💳 شماره کارت‌ها','paymentCardsSettings'],['👛 دسترسی کیف پول','walletAccessSettings'],
-            ['🏦 درگاه‌های آنلاین','adminPaymentMethodsMenu'],['🧾 رسید و تأیید سفارش','adminPaymentChecksMenu'],
-            ['💳 قوانین کارت‌به‌کارت','proC2CMenu'],['🎁 هدیه خرید و تمدید','rewardSettings']]],
-        'PaymentChecks'=>['🧾 رسید و تأیید سفارش','adminPaymentsMenu',[
+        'Payments'=>['💳 کارت و درگاه','adminMainMenu',[
+            ['💳 شماره کارت‌ها','paymentCardsSettings'],['🏦 قوانین کارت‌به‌کارت','proC2CMenu'],
+            ['🔑 اتصال درگاه‌ها','paymentCredentialsSettings'],['🎛 روش‌های مجاز پرداخت','paymentMethodsSettings']]],
+        'PaymentChecks'=>['🧾 رسید و تأیید سفارش','adminMainMenu',[
             ['✅ تأیید خودکار سفارش','autoApproveOrdersMenu'],['🔍 تشخیص رسید تکراری','receiptDuplicateSettings']]],
         'PaymentMethods'=>['🏦 درگاه‌های آنلاین','adminPaymentsMenu',[
             ['🔑 اتصال درگاه‌ها','paymentCredentialsSettings'],['⚙️ روش‌های مجاز پرداخت','paymentMethodsSettings']]],
         'Users'=>['👤 مدیریت مشتری‌ها','adminMainMenu',[
             ['👤 مشتریان قدیمی','cgManage_legacy'],['🆕 مشتریان جدید','cgManage_new']]],
         'UserOperations'=>['👤 مدیریت کاربران','adminMainMenu',[
-            ['🔎 جستجوی کاربر','userReports'],['🚫 مسدودی کاربران','adminBlocksMenu'],
-            ['💰 کیف پول کاربر','adminWalletMenu'],['🎗 دعوت و زیرمجموعه','adminMarketingMenu'],
-            ['✉️ پیام به کاربر','messageToSpeceficUser'],['🔐 ورود و عضویت','adminAccessMenu'],
-            ['👥 فهرست کاربران','cgCustomers_legacy_0'],['🔁 انتقال به مشتری جدید','cgRemoveLegacy']]],
-        'Marketing'=>['🎗 دعوت و زیرمجموعه','adminUserOperationsMenu',[
-            ['👥 زیرمجموعه‌های کاربر','proReferralAsk'],['🎗 بنر و پورسانت','inviteSetting']]],
+            ['🔎 جستجوی کاربر','userReports'],['👥 فهرست کاربران','cgCustomers_legacy_0'],
+            ['🚫 مسدودی و رفع مسدودی','adminBlocksMenu'],['✉️ پیام به کاربر','messageToSpeceficUser'],
+            ['👥 زیرمجموعه‌های کاربر','proReferralAsk'],['🔁 انتقال به مشتری جدید','cgRemoveLegacy']]],
+        'Marketing'=>['🎁 تخفیف و دعوت','adminMainMenu',[
+            ['🏷 کدهای تخفیف','discount_codes'],['🎁 پاداش خرید و تمدید','rewardSettings'],
+            ['🎗 بنر دعوت و پورسانت','inviteSetting'],['👥 بررسی زیرمجموعه‌ها','proReferralAsk']]],
         'UserLookup'=>['👤 اطلاعات و زیرمجموعه‌ها','adminUserOperationsMenu',[
             ['👤 گزارش یک کاربر','userReports'],['👥 زیرمجموعه‌های کاربر','proReferralAsk']]],
         'Wallet'=>['👛 کیف پول','adminMainMenu',[
-            ['👛 دسترسی کاربران و نمایندگان','walletAccessSettings'],['🔎 موجودی یک کاربر','userReports'],
-            ['➕ افزایش موجودی','increaseUserWallet'],['➖ کاهش موجودی','decreaseUserWallet']]],
+            ['🎛 دسترسی کیف پول','walletAccessSettings'],['🔎 موجودی یک کاربر','userReports'],
+            ['➕ شارژ کیف پول','increaseUserWallet'],['➖ کسر از کیف پول','decreaseUserWallet']]],
         'Blocks'=>['🚫 مسدودی و رفع مسدودی','adminUserOperationsMenu',[
             ['🚫 مسدودسازی عادی','banUser'],['🔇 مسدودسازی بی‌صدا','silentBanUser'],
             ['✅ رفع مسدودی','unbanUser']]],
@@ -102,7 +100,7 @@ function v2raystore_adminMenuTree(){
         'AgentOptions'=>['⚙️ تنظیمات نمایندگی','adminAgentsMenu',[
             ['نمایندگی','changeBotagencyState'],['فروش نماینده','changeBotagentSellState'],
             ['مبنای تخفیف','changeBotagencyPlanDiscount']]],
-        'Access'=>['🔐 قوانین ورود و عضویت','adminUserOperationsMenu',[
+        'Access'=>['🔐 قوانین ورود و عضویت','adminMainMenu',[
             ['🔑 دسترسی اعضای جدید','newMemberAccessMenu'],['🚪 معافیت عضویت','joinExemptMenu'],
             ['📱 تأیید شماره موبایل','botSettingsAccess'],['📢 کانال عضویت اجباری','paymentChannelsSettings']]],
         'Messages'=>['📨 پیام‌ها و پشتیبانی','adminMainMenu',[
@@ -123,17 +121,22 @@ function v2raystore_adminMenuTree(){
             ['⚙️ امکانات و وضعیت ربات','botSettings'],['🎛 ظاهر و دکمه‌ها','adminAppearanceMenu'],['👤 تنظیمات مشتریان قدیمی','cgLegacySettings'],['🆕 تنظیمات مشتریان جدید','customerGroupsMenu'],['👮 مدیران ربات','adminsList'],['📢 کانال‌ها و گروه گزارش','paymentChannelsSettings']]],
         'Appearance'=>['🎛 ظاهر و دکمه‌ها','adminSettingsMenu',[
             ['➕ دکمه‌های سفارشی','mainMenuButtons'],['🎛 چیدمان دکمه‌ها','userButtonSettings']]],
+        'Archive'=>['💾 بکاپ و گزارش گروه','adminMainMenu',[
+            ['💾 تنظیمات بکاپ','reportBackupSettingsMenu'],['📢 تنظیمات گزارش گروه','reportChannelSettingsMenu'],
+            ['🖥 بکاپ دیتابیس پنل‌ها','reportPanelDbBackupMenu'],['⏱ زمان‌بندی درآمد','editRewardTime']]],
         // Older messages with the old Quick callback remain usable.
         'Quick'=>['⚡ دسترسی سریع','adminMainMenu',[
-            ['🔎 جستجوی کانفیگ','searchUsersConfig'],['✉️ پیام به کاربر','messageToSpeceficUser'],
-            ['♻️ بروزرسانی کانفیگ‌ها','updateConfigsMenu'],['📦 پلن‌ها','backplan']]]
+            ['👤 جستجوی کاربر','userReports'],['🔎 جستجوی کانفیگ','searchUsersConfig'],
+            ['✉️ پیام به کاربر','messageToSpeceficUser'],['👛 دسترسی کیف پول','walletAccessSettings'],
+            ['📦 مدیریت پلن‌ها','backplan'],['🔄 به‌روزرسانی کانفیگ‌ها','updateConfigsMenu'],
+            ['🧾 تأیید خودکار','autoApproveOrdersMenu'],['📤 ارسال سریع بکاپ','quickReportBackupNow']]]
     ];
     if(($GLOBALS['v2seg_shared_context']??'')==='new'){
         $tree['UserOperations'][2]=[
             ['🔎 جستجوی کاربر','userReports'],['🚫 مسدودی کاربران','adminBlocksMenu'],
-            ['💰 کیف پول کاربر','adminWalletMenu'],['✉️ پیام به کاربر','messageToSpeceficUser'],
-            ['👥 فهرست کاربران','cgCustomers_new_0'],['🛍 خریداران و انتقال','cgBuyers_0'],['🔁 انتقال با آیدی','cgTransferNewToLegacy'],['⚙️ تنظیمات مشتریان جدید','customerGroupsMenu']];
-        $tree['Wallet'][2]=[['➕ افزایش موجودی','increaseUserWallet'],['➖ کاهش موجودی','decreaseUserWallet'],['🔎 موجودی یک کاربر','userReports']];
+            ['👥 فهرست کاربران','cgCustomers_new_0'],['✉️ پیام به کاربر','messageToSpeceficUser'],
+            ['🛍 خریداران و انتقال','cgBuyers_0'],['🔁 انتقال با آیدی','cgTransferNewToLegacy']];
+        $tree['Wallet'][2]=[['➕ شارژ کیف پول','increaseUserWallet'],['➖ کسر از کیف پول','decreaseUserWallet'],['🔎 موجودی یک کاربر','userReports']];
         $tree['Agents'][2]=[['👥 فهرست نمایندگان','agentsList'],['➕ افزودن نماینده','addAgentManual'],['📋 درخواست‌های ردشده','rejectedAgentList']];
         $tree['Configs'][2]=[['🔎 جستجوی کانفیگ','searchUsersConfig'],['➕ ثبت کانفیگ کاربر','manualAttachConfig'],['📦 ساخت چند اکانت','createMultipleAccounts']];
     }
@@ -194,14 +197,16 @@ function v2raystore_adminMenuText($name){
     $tree = v2raystore_adminMenuTree();
     $entry = $tree[$name] ?? $tree['Main'];
 
-    $path = [$entry[0]];
+    $path = [];
     $parent = $entry[1];
     while(preg_match('/^admin([A-Za-z]+)Menu$/D', $parent, $m) && isset($tree[$m[1]])){
+        if($m[1]==='Main')break;
         array_unshift($path, $tree[$m[1]][0]);
         $parent = $tree[$m[1]][1];
     }
-    return '<b>' . htmlspecialchars($entry[0], ENT_QUOTES, 'UTF-8') . "</b>\n\n"
-        . 'مسیر: ' . implode(' ← ', $path) . "\n\nگزینه موردنظر را انتخاب کنید.";
+    $path[]=$entry[0];
+    $hint=$name==='Quick'?"\n\n📤 بکاپ با یک لمس به مقصد تنظیم‌شده ارسال می‌شود.":'';
+    return '<b>'.htmlspecialchars(implode(' ← ',$path),ENT_QUOTES,'UTF-8').'</b>'.$hint;
 }
 
 // Keep one originating screen per user's active form, separate from users.temp.
@@ -281,6 +286,13 @@ function v2raystore_handleAdminNavigation(){
         sendMessage(v2raystore_adminMenuText($menu), v2raystore_adminMenuKeys($menu), 'HTML');
         exit();
     }
+    if(($data??'')==='quickReportBackupNow'){
+        alert('در حال ارسال بکاپ به مقصد تنظیم‌شده…');
+        $res=v2raystore_runReportDatabaseBackups(true);
+        $notice=(!empty($res['ok'])?'✅ ':'❌ ').v2raystore_h($res['message']??'پاسخ بکاپ دریافت نشد.');
+        editText($message_id,v2raystore_adminMenuText('Quick')."\n\n".$notice,v2raystore_adminMenuKeys('Quick'),'HTML');
+        exit;
+    }
     $tree = v2raystore_adminMenuTree();
     if(preg_match('/^admin([A-Za-z]+)Menu$/D', (string)($data ?? ''), $m) && isset($tree[$m[1]])){
         setUser();
@@ -355,6 +367,7 @@ function v2raystore_adminMenuFromMarkup($markup){
         foreach($row as $button) if(isset($button['callback_data'])) $callbacks[] = $button['callback_data'];
     }
     foreach(v2raystore_adminMenuTree() as $name=>$entry){
+        if($name==='LegacyDashboard' || abs(count($callbacks)-count($entry[2]))>2)continue;
         if(in_array($name,['Main','Users'],true) && function_exists('v2seg_adminGroupEnabled') && !v2seg_adminGroupEnabled('new')) continue;
         $expected = json_decode(v2raystore_adminMenuKeys($name),true)['inline_keyboard'];
         $expectedCallbacks = [];
