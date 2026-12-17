@@ -1516,7 +1516,7 @@ if($data == "toggleTestAccountAutoDelete" && ($from_id == $admin || $userInfo['i
     $msg = "🧪 <b>مدیریت اکانت تست</b>
 
 " .
-           "حذف خودکار اکانت تست بعد از پایان: <b>" . ($newState === 'on' ? 'روشن ✅' : 'خاموش ❌') . "</b>";
+           "ورود اکانت تست به صف حذف با مهلت تعیین‌شده: <b>" . ($newState === 'on' ? 'روشن ✅' : 'خاموش ❌') . "</b>";
     editText($message_id, $msg, v2raystore_getTestAccountManageKeys(), "HTML");
     exit();
 }
@@ -5725,122 +5725,7 @@ if($data == 'inboundMoveRun' && ($from_id == $admin || $userInfo['isAdmin'] == t
     exit();
 }
 
-// 🗑 پنل مستقل پاکسازی کانفیگ‌های تمام‌شده
-// این پنل از بخش آپدیت جداست و همه‌ی وضعیت‌ها روی همان پیام قبلی edit می‌شوند.
-if($data == "cleanOldConfigsMenu" && ($from_id == $admin || $userInfo['isAdmin'] == true)){
-    setUser();
-    if(function_exists('v2raystore_registerCleanOldUiMessage')) v2raystore_registerCleanOldUiMessage($from_id, $message_id);
-    $txt = function_exists('v2raystore_buildCleanOldControlPanelText') ? v2raystore_buildCleanOldControlPanelText() : "🗑 پنل پاکسازی در دسترس نیست.";
-    $keys = function_exists('v2raystore_cleanOldControlPanelKeyboard') ? v2raystore_cleanOldControlPanelKeyboard() : json_encode(['inline_keyboard'=>[[['text'=>$buttonValues['back_button'],'callback_data'=>'adminConfigsMenu']]]], JSON_UNESCAPED_UNICODE);
-    editText($message_id, $txt, $keys, 'HTML');
-    exit();
-}
-
-if(in_array($data ?? '', ["cleanOldConfigsPreview", "cleanOldConfigsRefreshPanel", "cleanOldConfigsQueueStatus"], true) && ($from_id == $admin || $userInfo['isAdmin'] == true)){
-    if(function_exists('v2raystore_registerCleanOldUiMessage')) v2raystore_registerCleanOldUiMessage($from_id, $message_id);
-    $txt = function_exists('v2raystore_buildCleanOldControlPanelText') ? v2raystore_buildCleanOldControlPanelText() : "🗑 وضعیت در دسترس نیست.";
-    $keys = function_exists('v2raystore_cleanOldControlPanelKeyboard') ? v2raystore_cleanOldControlPanelKeyboard() : json_encode(['inline_keyboard'=>[[['text'=>$buttonValues['back_button'],'callback_data'=>'adminConfigsMenu']]]], JSON_UNESCAPED_UNICODE);
-    editText($message_id, $txt, $keys, 'HTML');
-    exit();
-}
-
-if($data == "cleanOldConfigsToggleAuto" && ($from_id == $admin || $userInfo['isAdmin'] == true)){
-    $auto = function_exists('v2raystore_cleanSettingGet') ? (string)(v2raystore_cleanSettingGet("CLEAN_OLD_CONFIGS_AUTO") ?? "off") : (string)(farid_getSettingValue("CLEAN_OLD_CONFIGS_AUTO") ?? "off");
-    $auto = ($auto == "on") ? "off" : "on";
-    if(function_exists('v2raystore_cleanSettingSet')) v2raystore_cleanSettingSet("CLEAN_OLD_CONFIGS_AUTO", $auto);
-    else farid_setSettingValue("CLEAN_OLD_CONFIGS_AUTO", $auto);
-    if(function_exists('v2raystore_registerCleanOldUiMessage')) v2raystore_registerCleanOldUiMessage($from_id, $message_id);
-    $txt = function_exists('v2raystore_buildCleanOldControlPanelText') ? v2raystore_buildCleanOldControlPanelText(['notice'=>'وضعیت حذف خودکار تغییر کرد.']) : "✅ انجام شد";
-    $keys = function_exists('v2raystore_cleanOldControlPanelKeyboard') ? v2raystore_cleanOldControlPanelKeyboard() : null;
-    editText($message_id, $txt, $keys, 'HTML');
-    exit();
-}
-
-if($data == "cleanOldConfigsSetDays" && ($from_id == $admin || $userInfo['isAdmin'] == true)){
-    sendMessage("⏱ تعداد روز بعد از اتمام واقعی کانفیگ را بفرست.\n\nمثال: اگر 2 بفرستی، کانفیگ‌هایی حذف می‌شوند که حداقل ۲ روز از تمام شدن زمان یا حجمشان در خود پنل گذشته باشد.\n\nفقط عدد بفرست.", $cancelKey);
-    setUser("cleanOldConfigsSetDays");
-    exit();
-}
-if(($userInfo['step'] ?? '') == "cleanOldConfigsSetDays" && ($from_id == $admin || $userInfo['isAdmin'] == true) && $text != $buttonValues['cancel']){
-    if(!is_numeric($text)){
-        sendMessage("⛔️ فقط عدد بفرست.");
-        exit();
-    }
-    $days = intval($text);
-    if($days < 1) $days = 1;
-    if($days > 3650) $days = 3650;
-    if(function_exists('v2raystore_cleanSettingSet')) v2raystore_cleanSettingSet("CLEAN_OLD_CONFIGS_DAYS", strval($days));
-    else farid_setSettingValue("CLEAN_OLD_CONFIGS_DAYS", strval($days));
-    setUser();
-    $txt = function_exists('v2raystore_buildCleanOldControlPanelText') ? v2raystore_buildCleanOldControlPanelText(['notice'=>"بازه پاکسازی روی $days روز تنظیم شد."]) : "✅ بازه پاکسازی روی $days روز تنظیم شد.";
-    $keys = function_exists('v2raystore_cleanOldControlPanelKeyboard') ? v2raystore_cleanOldControlPanelKeyboard() : json_encode(['inline_keyboard'=>[[['text'=>'🗑 پنل پاکسازی','callback_data'=>'cleanOldConfigsMenu']]]], JSON_UNESCAPED_UNICODE);
-    sendMessage($txt, $keys, 'HTML');
-    exit();
-}
-
-if($data == "cleanOldConfigsScanRunOnce" && ($from_id == $admin || $userInfo['isAdmin'] == true)){
-    if(function_exists('v2raystore_registerCleanOldUiMessage')) v2raystore_registerCleanOldUiMessage($from_id, $message_id);
-    if(function_exists('v2raystore_getCleanOldPanelScanSession') && function_exists('v2raystore_startCleanOldPanelScan')){
-        $session = v2raystore_getCleanOldPanelScanSession();
-        if(empty($session['active']) || intval($session['active']) !== 1){
-            v2raystore_startCleanOldPanelScan('manual', true);
-        }
-    }
-    $scanRes = function_exists('v2raystore_runCleanOldPanelScanStep') ? v2raystore_runCleanOldPanelScanStep(20, 18, false) : ['processed'=>0];
-    $txt = function_exists('v2raystore_buildCleanOldControlPanelText') ? v2raystore_buildCleanOldControlPanelText(['scan'=>$scanRes, 'notice'=>'یک مرحله بررسی پنل انجام شد.']) : "یک مرحله اجرا شد.";
-    $keys = function_exists('v2raystore_cleanOldControlPanelKeyboard') ? v2raystore_cleanOldControlPanelKeyboard() : null;
-    editText($message_id, $txt, $keys, 'HTML');
-    exit();
-}
-
-if($data == "cleanOldConfigsScanStop" && ($from_id == $admin || $userInfo['isAdmin'] == true)){
-    if(function_exists('v2raystore_stopCleanOldPanelScan')) v2raystore_stopCleanOldPanelScan();
-    if(function_exists('v2raystore_registerCleanOldUiMessage')) v2raystore_registerCleanOldUiMessage($from_id, $message_id);
-    $txt = function_exists('v2raystore_buildCleanOldControlPanelText') ? v2raystore_buildCleanOldControlPanelText(['notice'=>'بررسی مرحله‌ای پنل متوقف شد.']) : "⛔️ متوقف شد.";
-    $keys = function_exists('v2raystore_cleanOldControlPanelKeyboard') ? v2raystore_cleanOldControlPanelKeyboard() : null;
-    editText($message_id, $txt, $keys, 'HTML');
-    exit();
-}
-
-if(in_array($data ?? '', ["cleanOldConfigsDoDelete", "cleanOldConfigsQueueRunOnce"], true) && ($from_id == $admin || $userInfo['isAdmin'] == true)){
-    // دکمه «ثبت صف حذف» حذف شده؛ کانفیگ‌های شناسایی‌شده خودکار داخل لیست آماده حذف می‌آیند.
-    // این دکمه فقط حذف مرحله‌ای را شروع/ادامه می‌دهد و همان پیام پنل را edit می‌کند.
-    if(function_exists('v2raystore_registerCleanOldUiMessage')) v2raystore_registerCleanOldUiMessage($from_id, $message_id);
-
-    $days = intval(function_exists('v2raystore_cleanSettingGet') ? (v2raystore_cleanSettingGet("CLEAN_OLD_CONFIGS_DAYS") ?? 10) : (farid_getSettingValue("CLEAN_OLD_CONFIGS_DAYS") ?? 10));
-    if($days <= 0) $days = 10;
-
-    $job = function_exists('v2raystore_getCleanOldConfigsJob') ? v2raystore_getCleanOldConfigsJob() : ['state'=>0];
-    if(empty($job['state']) || intval($job['state']) !== 1){
-        $total = function_exists('v2raystore_quickCountCleanOldConfigCandidates') ? v2raystore_quickCountCleanOldConfigCandidates($days, 'panel_expiry') : 0;
-        if($total <= 0){
-            $txt = function_exists('v2raystore_buildCleanOldControlPanelText') ? v2raystore_buildCleanOldControlPanelText(['notice'=>'فعلاً لیست آماده حذف خالی است؛ بررسی پنل را شروع کن تا موارد تمام‌شده مستقیم وارد لیست شوند.']) : "✅ موردی برای حذف نیست.";
-            $keys = function_exists('v2raystore_cleanOldControlPanelKeyboard') ? v2raystore_cleanOldControlPanelKeyboard() : null;
-            editText($message_id, $txt, $keys, 'HTML');
-            exit();
-        }
-        if(function_exists('v2raystore_startCleanOldConfigsJob')){
-            v2raystore_startCleanOldConfigsJob($days, 'panel_expiry', $from_id, $total);
-        }
-    }
-
-    $deleteRes = function_exists('v2raystore_processCleanOldConfigsJob') ? v2raystore_processCleanOldConfigsJob(5, 9, true) : ['processed'=>0];
-    $notice = 'حذف مرحله‌ای شروع/ادامه پیدا کرد. از این به بعد worker همان پیام را بروزرسانی می‌کند.';
-    if(is_array($deleteRes) && !empty($deleteRes['message'])) $notice = (string)$deleteRes['message'];
-    $txt = function_exists('v2raystore_buildCleanOldControlPanelText') ? v2raystore_buildCleanOldControlPanelText(['delete'=>$deleteRes, 'notice'=>$notice]) : "یک مرحله حذف اجرا شد.";
-    $keys = function_exists('v2raystore_cleanOldControlPanelKeyboard') ? v2raystore_cleanOldControlPanelKeyboard() : null;
-    editText($message_id, $txt, $keys, 'HTML');
-    exit();
-}
-
-if($data == "cleanOldConfigsQueueStop" && ($from_id == $admin || $userInfo['isAdmin'] == true)){
-    if(function_exists('v2raystore_stopCleanOldConfigsJob')) v2raystore_stopCleanOldConfigsJob();
-    if(function_exists('v2raystore_registerCleanOldUiMessage')) v2raystore_registerCleanOldUiMessage($from_id, $message_id);
-    $txt = function_exists('v2raystore_buildCleanOldControlPanelText') ? v2raystore_buildCleanOldControlPanelText(['notice'=>'صف حذف متوقف شد.']) : "⛔️ صف متوقف شد.";
-    $keys = function_exists('v2raystore_cleanOldControlPanelKeyboard') ? v2raystore_cleanOldControlPanelKeyboard() : null;
-    editText($message_id, $txt, $keys, 'HTML');
-    exit();
-}
+if(($from_id == $admin || !empty($userInfo['isAdmin'])) && expiryMenu($data??'', $text??'', $userInfo['step']??'', $message_id??0))exit();
 
 // وضعیت عملیات
 if($data == "updateConfigsStatus" && ($from_id == $admin || $userInfo['isAdmin'] == true)){
