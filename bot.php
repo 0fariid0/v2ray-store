@@ -62,6 +62,42 @@ if($robotState == "off" && $from_id != $admin){
     exit();
 }
 v2raystore_normalizeAdminCallback();
+// An inline purchase button is navigation, never an answer to a text prompt.
+// Save the original step before admin navigation suppresses callback input.
+$purchaseNav = isset($update->callback_query) && preg_match(
+    '~^(?:(?:confirmPurchaseRules_)?(?:buySubscription|agentOneBuy|agentMuchBuy)|(?:selectServer\d+|select(?:Category|Plan|CustomPlan|CustomePlan)\d+_\d+)_(?:none|one|much|renew\d+))$~D',
+    (string)($data ?? '')
+);
+$homeNav = ($data ?? '') === 'mainMenu' || (isset($update->message->text) &&
+    (preg_match('~^/start(?:@[A-Za-z0-9_]+)?(?:\s|$)~i', trim($text)) || $text === ($buttonValues['back_to_main'] ?? null)));
+$previousInput = (string)($userInfo['step'] ?? '');
+$menuNav = isset($update->callback_query) && in_array($data ?? '', [
+    'myInfo','mySubscriptions','agentConfigsList','increaseMyWallet','inviteFriends',
+    'tutorialsMenu','faqMenu','availableServers','availableServers2','supportSection',
+    'showUUIDLeft','agencySettings','requestAgency','getTestAccount'
+], true);
+if($purchaseNav || $menuNav || ($data ?? '') === 'mainMenu') $text = '';
+
+function v2storeMenuScreen($title, $keys, $parse = null){
+    global $message_id, $from_id, $update;
+    $origin = $update->callback_query->message ?? null;
+    $res = null;
+    if(isset($origin->text) && ($origin->chat->id ?? 0) == $from_id && !empty($message_id)){
+        $res = editText($message_id, $title, $keys, $parse);
+    }
+    if(empty($res->ok) && stripos((string)($res->description ?? ''), 'message is not modified') === false){
+        $res = sendMessage($title, $keys, $parse);
+        if(empty($res->ok)){
+            error_log('Menu delivery failed: Telegram '.(int)($res->error_code ?? 0));
+            alert('نمایش منو انجام نشد. کمی بعد دوباره تلاش کنید.', true);
+            exit();
+        }
+    }
+    eqAck();
+    exit();
+}
+
+
 v2seg_reportRoute();
 v2raystore_handleAdminNavigation();
 if(($from_id == $admin || !empty($userInfo['isAdmin'])) && expiryMenu($data??'', $text??'', $userInfo['step']??'', $message_id??0))exit();
@@ -83,10 +119,52 @@ if(empty($userInfo['is_agent']) && $from_id != $admin && empty($userInfo['isAdmi
     }
 }
 
+// A failed, read-only menu lookup should not cause retries of the same
+// broken button. Leave all checkout, receipt and payment error handling intact.
+if($purchaseNav && !str_starts_with($data, 'selectPlan') && !str_starts_with($data, 'selectCustomePlan')){
+    set_exception_handler(static function(Throwable $error) use ($data, $callbackId){
+        error_log(sprintf('Store menu %s: %s (%d) at %s:%d', $data, get_class($error),
+            $error->getCode(), basename($error->getFile()), $error->getLine()));
+        $notice = 'نمایش منوی خرید ممکن نشد. کمی بعد دوباره تلاش کنید.';
+        if(!headers_sent() && PHP_SAPI !== 'cli'){
+            http_response_code(200);
+            header('Content-Type: application/json');
+            echo json_encode(['method'=>'answerCallbackQuery', 'callback_query_id'=>(string)$callbackId,
+                'text'=>$notice, 'show_alert'=>true]);
+        }else{
+            alert($notice, true);
+        }
+    });
+}
+
+// Do not discard an outstanding receipt when a customer taps an old Buy button.
+$receiptInput = v2raystore_isCartToCartReceiptStep($previousInput, $receiptParts);
+$keepReceipt = false;
+if(($purchaseNav || $menuNav) && $receiptInput){
+    $openPayment = v2raystore_getPayByHash($receiptParts[2]);
+    if(($openPayment['state'] ?? '') === 'pending' && empty($openPayment['receipt_file_id']) &&
+        v2raystore_receiptEntryAllowed($openPayment, $from_id, $receiptParts[1])){
+        $keepReceipt = $menuNav && in_array($data, ['myInfo','mySubscriptions','agentConfigsList',
+            'inviteFriends','tutorialsMenu','faqMenu','availableServers','availableServers2'], true);
+        if(!$keepReceipt){
+            sendMessage('هنوز منتظر عکس رسید سفارش قبلی هستیم. عکس را بفرستید یا برای خرید جدید، سفارش قبلی را لغو کنید.',
+                v2raystore_cartToCartReceiptKeyboard($receiptParts[2]), null);
+            eqAck();
+            exit();
+        }
+    }
+}
+$leavePrompt = ($purchaseNav || $menuNav || $homeNav) && !in_array($previousInput, ['banned','newMemberApprovalWait','newMemberEnterReferrer'], true);
+if($leavePrompt && !($receiptInput && isset($update->message))){
+    $userInfo['step'] = 'none';
+    $userInfo['temp'] = '';
+}
+
+
 v2seg_guardSelection();
 v2cfg_handle();
 v2hist_handle();
-if(v2raystore_stopPurchaseIfBlocked($data ?? '', $userInfo['step'] ?? '')){
+if(!$homeNav && v2raystore_stopPurchaseIfBlocked($data ?? '', $userInfo['step'] ?? '')){
     exit();
 }
 if(function_exists('v2raystore_pro_handle_bot_update')){
@@ -484,9 +562,8 @@ if(function_exists('v2raystore_isCartToCartReceiptStep') && isset($update->messa
     exit();
 }
 
-if(function_exists('v2raystore_processAutoApproveOrders')){
-    v2raystore_processAutoApproveOrders(false, 2);
-}
+// Scheduled approvals run in settings/autoApproveOrders.php (receipt wakeup + cron).
+// Never run unrelated panel writes while holding a customer's webhook lock.
 if($data == 'autoApproveOrdersMenu' && ($from_id == $admin || $userInfo['isAdmin'] == true)){
     editText($message_id, v2raystore_getAutoApproveMenuText(), v2raystore_getAutoApproveMenuKeys(), 'HTML');
     exit();
@@ -1855,15 +1932,16 @@ if($userInfo['phone'] == null && $from_id != $admin && $userInfo['isAdmin'] != t
 		exit();
     }
 }
-if(preg_match('/^\/([Ss]tart)/', $text) or $text == $buttonValues['back_to_main'] or $data == 'mainMenu') {
+if(($purchaseNav || $menuNav) && !$keepReceipt && $leavePrompt && $previousInput !== '' && $previousInput !== 'none'){
+    setUser();
+    setUser('', 'temp');
+}
+if($homeNav || preg_match('/^\/([Ss]tart)/', (string)$text) || $text == $buttonValues['back_to_main'] || $data == 'mainMenu') {
     setUser();
     setUser("", "temp"); 
     $startMessageText = function_exists('v2raystore_getMainText') ? v2raystore_getMainText('start_message', $mainValues['start_message'] ?? '') : ($mainValues['start_message'] ?? '');
     if(isset($data) and $data == "mainMenu"){
-        $res = editText($message_id, $startMessageText, getMainKeys(), null);
-        if(!$res->ok){
-            sendMessage($startMessageText, getMainKeys(), null);
-        }
+        v2storeMenuScreen($startMessageText, getMainKeys());
     }else{
         if($from_id != $admin && empty($userInfo['first_start'])){
             setUser('sent','first_start');
@@ -1876,6 +1954,7 @@ if(preg_match('/^\/([Ss]tart)/', $text) or $text == $buttonValues['back_to_main'
         }
         sendMessage($startMessageText, getMainKeys(), null);
     }
+    exit();
 }
 if(preg_match('/^sendMessageToUser(\d+)/',$data,$match) && ($from_id == $admin || $userInfo['isAdmin'] == true) && $text != $buttonValues['cancel']){
     editText($message_id,'لطفاً متن پیام مورد نظر را ارسال کنید.');
@@ -3514,7 +3593,7 @@ if($data=="myInfo"){
     }
     $accountKeys[] = [['text'=>$buttonValues['back_button'],'callback_data'=>"mainMenu"]];
     $keys = json_encode(['inline_keyboard'=>$accountKeys], JSON_UNESCAPED_UNICODE);
-    editText($message_id, "
+    v2storeMenuScreen("
 💞 اطلاعات حساب شما:
     
 🔰 شناسه کاربری: <code> $from_id </code>
@@ -3547,6 +3626,8 @@ if($data=="increaseMyWallet"){
     delMessage();
     sendMessage("لطفاً مبلغ شارژ کیف پول را به تومان وارد کنید. حداقل مبلغ قابل ثبت ۵۰۰۰ تومان است.",$cancelKey);
     setUser($data);
+    eqAck();
+    exit();
 }
 if($userInfo['step'] == "increaseMyWallet" && $text != $buttonValues['cancel']){
     if(!v2raystore_isWalletOpenForCurrentUser()){
@@ -3800,8 +3881,7 @@ if(($data == "agentOneBuy" || $data=='buySubscription' || $data == "agentMuchBuy
         editText($message_id, $startMessageText, getMainKeys(), null);
         exit();
     }
-    editText($message_id, v2raystore_purchaseRulesMessage(), v2raystore_purchaseRulesKeyboard($data), null);
-    exit();
+    v2storeMenuScreen(v2raystore_purchaseRulesMessage(), v2raystore_purchaseRulesKeyboard($data));
 }
 if(($data == "agentOneBuy" || $data=='buySubscription' || $data == "agentMuchBuy") && ($botState['sellState']=="on" || ($from_id == $admin || $userInfo['isAdmin'] == true))){
     if(function_exists('v2raystore_orderCooldownCheck') && $from_id != $admin && empty($userInfo['isAdmin'])){
@@ -3849,7 +3929,7 @@ if(($data == "agentOneBuy" || $data=='buySubscription' || $data == "agentMuchBuy
     }
     $keyboard = array_chunk($keyboard,1);
     $keyboard[] = [['text'=>$buttonValues['back_to_main'],'callback_data'=>"mainMenu"]];
-    editText($message_id, $mainValues['buy_sub_select_location'], json_encode(['inline_keyboard'=>$keyboard]));
+    v2storeMenuScreen($mainValues['buy_sub_select_location'], json_encode(['inline_keyboard'=>$keyboard]));
 }
 if($data=='createMultipleAccounts' && ($from_id == $admin || $userInfo['isAdmin'] == true)){
     $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `active`=1 and `ucount` > 0 ORDER BY `id` ASC");
@@ -6342,35 +6422,27 @@ if(preg_match('/selectServer(?<serverId>\d+)_(?<buyType>\w+)/',$data, $match) &&
         }
     }
         
-    $stmt = $connection->prepare("SELECT * FROM `server_categories` WHERE `parent`=0 order by `id` asc");
+    // Select only categories with a visible, paid plan in a single query.
+    $stmt = $connection->prepare("SELECT c.id,c.title FROM server_categories c WHERE c.parent=0
+        AND EXISTS (SELECT 1 FROM server_plans p WHERE p.server_id=? AND p.catid=c.id AND p.active=1
+        AND p.price<>0" . v2seg_planSql('p') . ") ORDER BY c.id ASC");
+    $stmt->bind_param('i', $sid);
     $stmt->execute();
     $respd = $stmt->get_result();
     $stmt->close();
     if($respd->num_rows == 0){
-        alert($mainValues['category_not_avilable']);
+        alert($mainValues['category_not_avilable'], true);
+        exit();
     }else{
-        
         $keyboard = [];
         while ($file = $respd->fetch_assoc()){
-            $id = $file['id'];
-            $name = $file['title'];
-            $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `server_id`=? and `catid`=? and `active`=1 AND COALESCE(`price`,0) != 0" . v2seg_planSql() . "");
-            $stmt->bind_param("ii", $sid, $id);
-            $stmt->execute();
-            $rowcount = $stmt->get_result()->num_rows; 
-            $stmt->close();
-            if($rowcount>0) $keyboard[] = ['text' => "$name", 'callback_data' => "selectCategory{$id}_{$sid}_{$match['buyType']}"];
+            $keyboard[] = ['text' => $file['title'], 'callback_data' => "selectCategory{$file['id']}_{$sid}_{$match['buyType']}"];
         }
-        if(empty($keyboard)){
-            alert($mainValues['category_not_avilable']);exit;
-        }
-        alert($mainValues['receive_categories']);
-
         $backCallback = ($match['buyType'] == "one"?"agentOneBuy":($match['buyType'] == "much"?"agentMuchBuy":"buySubscription"));
         if(preg_match('/^renew\d+$/', $match['buyType'])) $backCallback = 'mySubscriptions';
         $keyboard[] = ['text' => $buttonValues['back_to_main'], 'callback_data' => $backCallback];
         $keyboard = array_chunk($keyboard,1);
-        editText($message_id,$mainValues['buy_sub_select_category'], json_encode(['inline_keyboard'=>$keyboard]));
+        v2storeMenuScreen($mainValues['buy_sub_select_category'], json_encode(['inline_keyboard'=>$keyboard]));
     }
 
 }
@@ -6414,9 +6486,9 @@ if(preg_match('/selectCategory(?<categoryId>\d+)_(?<serverId>\d+)_(?<buyType>\w+
     $respd = $stmt->get_result();
     $stmt->close();
     if($respd->num_rows==0){
-        alert($mainValues['no_plan_available']); 
+        alert($mainValues['no_plan_available'], true);
+        exit();
     }else{
-        alert($mainValues['receive_plans']);
         $keyboard = [];
         while($file = $respd->fetch_assoc()){
             $id = $file['id'];
@@ -6434,7 +6506,7 @@ if(preg_match('/selectCategory(?<categoryId>\d+)_(?<serverId>\d+)_(?<buyType>\w+
         }
         $keyboard[] = ['text' => $buttonValues['back_to_main'], 'callback_data' => "selectServer{$sid}_{$match['buyType']}"];
         $keyboard = array_chunk($keyboard,1);
-        editText($message_id,$mainValues['buy_sub_select_plan'], json_encode(['inline_keyboard'=>$keyboard]));
+        v2storeMenuScreen($mainValues['buy_sub_select_plan'], json_encode(['inline_keyboard'=>$keyboard]));
     }
 
 }
@@ -6450,7 +6522,6 @@ if(preg_match('/selectCustomPlan(?<categoryId>\d+)_(?<serverId>\d+)_(?<buyType>\
     $stmt->execute();
     $respd = $stmt->get_result();
     $stmt->close();
-    alert($mainValues['receive_plans']);
     $keyboard = [];
     while($file = $respd->fetch_assoc()){
         $id = $file['id'];
@@ -6459,7 +6530,7 @@ if(preg_match('/selectCustomPlan(?<categoryId>\d+)_(?<serverId>\d+)_(?<buyType>\
     }
     $keyboard[] = ['text' => $buttonValues['back_to_main'], 'callback_data' => "selectServer{$sid}_{$match['buyType']}"];
     $keyboard = array_chunk($keyboard,1);
-    editText($message_id, $mainValues['select_one_plan_to_edit'], json_encode(['inline_keyboard'=>$keyboard]));
+    v2storeMenuScreen($mainValues['select_one_plan_to_edit'], json_encode(['inline_keyboard'=>$keyboard]));
 
 }
 if(preg_match('/selectCustomePlan(?<planId>\d+)_(?<categoryId>\d+)_(?<buyType>\w+)/',$data, $match) && ($botState['sellState']=="on" ||$from_id == $admin)){
@@ -6480,6 +6551,8 @@ if(preg_match('/selectCustomePlan(?<planId>\d+)_(?<categoryId>\d+)_(?<buyType>\w
 	}
 	sendMessage(str_replace("VOLUME-PRICE", v2seg_price($price,null,false), $mainValues['customer_custome_plan_volume']),$cancelKey);
 	setUser("selectCustomPlanGB" . $match[1] . "_" . $match[2] . "_" . $match['buyType']);
+    eqAck();
+    exit();
 }
 if(preg_match('/selectCustomPlanGB(?<planId>\d+)_(?<categoryId>\d+)_(?<buyType>\w+)/',$userInfo['step'], $match) && ($botState['sellState']=="on" ||$from_id == $admin) && $text != $buttonValues['cancel']){
     if(!is_numeric($text)){
@@ -6807,6 +6880,7 @@ if((preg_match('/^discountSelectPlan(\d+)_(\d+)_(\d+)/',$userInfo['step'],$match
     if($botState['remark'] ==  "manual" && preg_match('/^selectPlan/',$data) && $match['buyType'] != "much" && !preg_match('/^renew\d+$/', $match['buyType'])){
         sendMessage($mainValues['customer_custome_plan_name'], $cancelKey);
         setUser('enterAccountName' . $match[1] . "_" . $match[2] . "_" . $match['buyType']);
+        if($purchaseNav) eqAck();
         exit();
     }
 
@@ -6834,6 +6908,7 @@ if((preg_match('/^discountSelectPlan(\d+)_(\d+)_(\d+)/',$userInfo['step'],$match
         if($match['buyType'] == "much"){
             setUser($data);
             sendMessage($mainValues['enter_account_amount'], $cancelKey);
+            if($purchaseNav) eqAck();
             exit();
         }
     }
@@ -6841,7 +6916,6 @@ if((preg_match('/^discountSelectPlan(\d+)_(\d+)_(\d+)/',$userInfo['step'],$match
     
     $id = $match[1];
 	$call_id = $match[2];
-    alert($mainValues['receving_information']);
     $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id`=? and `active`=1 AND COALESCE(`price`,0) != 0");
     $stmt->bind_param("i", $id);
     $stmt->execute();
@@ -6934,6 +7008,7 @@ if((preg_match('/^discountSelectPlan(\d+)_(\d+)_(\d+)/',$userInfo['step'],$match
                "حالت تمدید: <b>" . htmlspecialchars($renewModeText, ENT_QUOTES, 'UTF-8') . "</b>\n\n" .
                "یکی از روش‌های پرداخت را انتخاب کن:";
         sendMessage($msg, json_encode(['inline_keyboard'=>$renewKeyboard], JSON_UNESCAPED_UNICODE), "HTML");
+        if($purchaseNav) eqAck();
         exit();
     }
 
@@ -6985,6 +7060,8 @@ if((preg_match('/^discountSelectPlan(\d+)_(\d+)_(\d+)/',$userInfo['step'],$match
     }
     else $msg = str_replace(['PLAN-NAME', 'PRICE', 'DESCRIPTION'], [$name, $priceC, $desc], $mainValues['buy_subscription_detail']);
     sendMessage($msg, json_encode(['inline_keyboard'=>$keyboard]), "HTML");
+    if($purchaseNav) eqAck();
+    exit();
 }
 if(preg_match('/payCustomWithWallet(.*)/',$data, $match)){
     if(function_exists('v2raystore_approveSentOrderByHash')){

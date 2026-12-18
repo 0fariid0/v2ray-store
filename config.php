@@ -15380,7 +15380,7 @@ function resetClientTraffic($server_id, $remark, $inboundId = null){
     return $decodedResponse;
 }
 
-function v2raystore_addInboundAccountMulti($server_id, $client_id, $inbound_ids, $expiryTime, $remark, $volume, $limitip = 1, $newarr = '', $planId = null){
+function v2raystore_addInboundAccountMulti($server_id, $client_id, $inbound_ids, $expiryTime, $remark, $volume, $limitip = 1, $newarr = '', $planId = null, $inbounds = null){
     global $connection;
     $server_id = intval($server_id);
     $inbound_ids = v2raystore_decodePlanMultiInboundIds($inbound_ids);
@@ -15398,13 +15398,15 @@ function v2raystore_addInboundAccountMulti($server_id, $client_id, $inbound_ids,
         return (object)['success'=>false, 'msg'=>'ثبت یک کاربر روی چند اینباند فقط برای سنایی جدید پشتیبانی می‌شود.'];
     }
 
-    $json = getJson($server_id);
-    if(!$json || empty($json->success) || !isset($json->obj) || !is_array($json->obj)){
-        return (object)['success'=>false, 'msg'=>'خواندن اینباندهای پنل ناموفق بود.'];
+    if($inbounds === null){
+        $json = getJson($server_id);
+        if(empty($json->success) || !is_array($json->obj ?? null)){
+            return v2safeRejected('خواندن اینباندهای پنل ناموفق بود. درخواست ساخت ارسال نشد.');
+        }
+        $inbounds = $json->obj;
     }
-
     $available = [];
-    foreach($json->obj as $row){
+    foreach($inbounds as $row){
         if(!is_object($row)) continue;
         $rid = intval($row->id ?? 0);
         if($rid > 0) $available[$rid] = $row;
@@ -15494,17 +15496,19 @@ function v2raystore_addInboundAccountMulti($server_id, $client_id, $inbound_ids,
 
     if(function_exists('v2raystore_applyPanelClientComment')) v2raystore_applyPanelClientComment($client, 0, $client['email'] ?? $remark);
 
-    $payload = [
-        'client' => $client,
-        'inboundIds' => array_values($validIds)
-    ];
-    $decoded = v2raystore_sanaeiRequestJson($server_info, '/panel/api/clients/add', 'POST', $payload);
-    if(is_array($decoded)){
-        return json_decode(json_encode($decoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
-    }
-    return null; // No acknowledgement: never blindly submit a second creation.
+    return v2storeAddPanelClient($server_info, $client, $validIds);
 }
 
+// Reuse the session that just read the inbounds. No second login and no
+// resubmission when the server may have received a write but lost its reply.
+function v2storeAddPanelClient($server, $client, $inboundIds){
+    $payload = v2raystore_sanaeiNewNormalizePayload([
+        'client' => $client,
+        'inboundIds' => array_values($inboundIds)
+    ]);
+    $decoded = v2raystore_sanaeiRequestJson($server, '/panel/api/clients/add', 'POST', $payload);
+    return is_array($decoded) ? json_decode(json_encode($decoded)) : null;
+}
 
 function addInboundAccount($server_id, $client_id, $inbound_id, $expiryTime, $remark, $volume, $limitip = 1, $newarr = '', $planId = null){
     global $connection;
@@ -15542,7 +15546,11 @@ function addInboundAccount($server_id, $client_id, $inbound_id, $expiryTime, $re
     $volume = ($volume == 0) ? 0 : floor($volume * 1073741824);
 
     $response = getJson($server_id);
+    if($serverType === 'sanaei_new' && (empty($response->success) || !is_array($response->obj ?? null))){
+        return v2safeRejected('خواندن اینباندهای پنل ناموفق بود. درخواست ساخت ارسال نشد.');
+    }
     if(!$response) return null;
+    $iid = 0;
     $response = $response->obj;
     foreach($response as $row){
         if($row->id == $inbound_id) {
@@ -15556,10 +15564,10 @@ function addInboundAccount($server_id, $client_id, $inbound_id, $expiryTime, $re
     // Shadowsocks clients on sanaei_new must be created through the client API so the panel can
     // enforce cipher-specific password/key requirements (including Shadowsocks 2022 methods).
     if($serverType == "sanaei_new" && strtolower(trim((string)$protocol)) === 'shadowsocks'){
-        return v2raystore_addInboundAccountMulti($server_id, $client_id, [$inbound_id], $expiryTime, $remark, ($volume / 1073741824), $limitip, $newarr, $planId);
+        return v2raystore_addInboundAccountMulti($server_id, $client_id, [$inbound_id], $expiryTime, $remark, ($volume / 1073741824), $limitip, $newarr, $planId, $response);
     }
 
-    $settings = json_decode($row->settings, true);
+    $settings = $serverType === 'sanaei_new' ? [] : json_decode($row->settings, true);
     $id_label = $protocol == 'trojan' ? 'password' : 'id';
     if($newarr == ''){
 		if($serverType == "sanaei" || $serverType == "sanaei_new" || $serverType == "alireza"){
@@ -15607,13 +15615,20 @@ function addInboundAccount($server_id, $client_id, $inbound_id, $expiryTime, $re
                 "expiryTime" => $expiryTime
             ];
 		}
-        if($serverType == "sanaei_new") v2raystore_applyPanelClientComment($newClient, 0, $remark);
+        if($serverType === 'sanaei_new'){
+            v2raystore_applyPanelClientComment($newClient, 0, $remark);
+            return v2storeAddPanelClient($server_info, $newClient, [(int)$inbound_id]);
+        }
         $settings['clients'][] = $newClient;
     }elseif(is_array($newarr)){
-        if($serverType == "sanaei_new") v2raystore_applyPanelClientComment($newarr, 0, $newarr['email'] ?? $remark);
+        if($serverType === 'sanaei_new'){
+            v2raystore_applyPanelClientComment($newarr, 0, $newarr['email'] ?? $remark);
+            return v2storeAddPanelClient($server_info, $newarr, [(int)$inbound_id]);
+        }
         $settings['clients'][] = $newarr;
     }
 
+    if($serverType === 'sanaei_new') return v2safeRejected('اطلاعات ساخت سرویس معتبر نیست.');
     $settings['clients'] = array_values($settings['clients']);
     $settings = json_encode($settings);
 
@@ -15655,15 +15670,6 @@ function addInboundAccount($server_id, $client_id, $inbound_id, $expiryTime, $re
         return $loginResponse;
     }
     
-    if($serverType == "sanaei_new"){
-        $clientToAdd = ($newarr == '') ? $newClient : $newarr;
-        if(is_array($clientToAdd)) v2raystore_applyPanelClientComment($clientToAdd, 0, $clientToAdd['email'] ?? $remark);
-        $url = "$panel_url/panel/api/clients/add";
-        v2raystore_sanaeiNewJsonPost($curl, $url, $session, array("client" => $clientToAdd, "inboundIds" => array((int)$inbound_id)));
-        $response = curl_exec($curl);
-        curl_close($curl);
-        return json_decode($response);
-    }
     if($serverType == "sanaei" || $serverType == "sanaei_new" || $serverType == "alireza"){
         $newSetting = array();
         if($newarr == ''){
