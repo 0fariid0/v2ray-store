@@ -59,7 +59,7 @@ if(!function_exists('v2raystore_pro_ensure_schema')){
 function v2raystore_pro_ensure_schema(){
     global $connection;
     static $done = false;
-    if($done || v2raystore_schemaPatchDone('PRO_SCHEMA_FAST_V1')) return;
+    if($done || v2raystore_schemaPatchDone('PRO_SCHEMA_FAST_V2')) return;
     $ok = true;
     $done = true;
     $ok = v2raystore_pro_add_column_if_missing('users', 'last_join_state', "varchar(20) DEFAULT NULL") && $ok;
@@ -96,7 +96,7 @@ function v2raystore_pro_ensure_schema(){
         KEY `send_id` (`send_id`),
         KEY `unpinned` (`unpinned`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;");
-    if($ok && $pins)v2raystore_markSchemaPatchDone('PRO_SCHEMA_FAST_V1');
+    if($ok && $pins)v2raystore_markSchemaPatchDone('PRO_SCHEMA_FAST_V2');
 }}
 v2raystore_pro_ensure_schema();
 
