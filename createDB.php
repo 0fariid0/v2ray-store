@@ -204,6 +204,8 @@ $connection->query("CREATE TABLE `server_config` (
   `password` varchar(100) NOT NULL,
   `port_type` varchar(10) DEFAULT 'auto',
   `reality` varchar(10) DEFAULT 'false',
+  `cookie` text DEFAULT NULL,
+  `cookie_expire` int(11) NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`)
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci");
 
