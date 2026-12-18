@@ -22,25 +22,6 @@ if(PHP_SAPI !== 'cli'){
         exit;
     }
 }
-// Capture the failure location even on installs where baseInfo suppresses PHP errors.
-// Never log Telegram payloads, exception messages, query parameters or credentials.
-function storeFaultTag($file,$line,$reason){
-    $name = basename($file);
-    if(!preg_match('/^[a-zA-Z0-9_.-]+\.php$/D',$name)) $name='php';
-    $tag = $name.':'.(int)$line;
-    if(preg_match('/(?:Uncaught )?(mysqli_sql_exception|TypeError|ArgumentCountError|ValueError|ParseError|ErrorException|RuntimeException|Error):/',$reason,$m)) $tag.=' '.$m[1];
-    if(preg_match('/undefined function ([a-zA-Z0-9_]+)\(/i',$reason,$m)) $tag.=' missing '.$m[1];
-    elseif(preg_match('/Allowed memory size|Maximum execution time|Unknown column|Duplicate entry|doesn.t exist|Access denied|Too many connections|Deadlock|Lock wait timeout|Permission denied/i',$reason,$m)) $tag.=' '.$m[0];
-    return $tag;
-}
-register_shutdown_function(static function(){
-    $err=error_get_last();
-    if(!$err || !in_array($err['type'],[E_ERROR,E_PARSE,E_COMPILE_ERROR,E_CORE_ERROR,E_USER_ERROR],true))return;
-    $kind=isset($GLOBALS['update']->callback_query)?'button':(isset($GLOBALS['update']->message)?'message':'startup');
-    error_log('StoreFault '.$kind.' '.storeFaultTag($err['file'],$err['line'],$err['message']));
-});
-
-
 define('V2RAYSTORE_ORDER_WEBHOOK', true);
 include_once __DIR__ . '/config.php';
 check();
@@ -108,270 +89,6 @@ v2hist_handle();
 if(v2raystore_stopPurchaseIfBlocked($data ?? '', $userInfo['step'] ?? '')){
     exit();
 }
-// Catalogue buttons do not consume text input or run unrelated approvals.
-// Keep the original customer admission, phone, sale, audience and role gates.
-$catalogButton = isset($update->callback_query) && preg_match(
-    '~^(?:(?:confirmPurchaseRules_)?(?:buySubscription|agentOneBuy|agentMuchBuy)|(?:selectServer\d+|selectCategory\d+_\d+)_(?:none|one|much|renew\d+))$~D',
-    (string)($data ?? '')
-);
-if($catalogButton && ($from_id == $admin || !empty($userInfo['isAdmin']) || !empty($userInfo['phone']) || ($botState['requirePhone'] ?? '') !== 'on')){
-    $text = '';
-    v2raystore_handleNewMemberLock();
-    if(v2raystore_isCartToCartReceiptStep($userInfo['step'] ?? '', $receipt)){
-        $pay = v2raystore_getPayByHash($receipt[2]);
-        if(($pay['state'] ?? '')==='pending' && v2raystore_receiptEntryAllowed($pay,$from_id,$receipt[1])){
-            v2raystore_sendReceiptPhotoOnlyNotice($receipt[2]);
-            eqAck();
-            exit;
-        }
-    }
-    try{
-        if(!in_array($userInfo['step'] ?? '', ['', 'none','banned','newMemberApprovalWait','newMemberEnterReferrer'],true)){
-            setUser();
-            setUser('', 'temp');
-            $userInfo['step']='none';
-            $userInfo['temp']='';
-        }
-        storeCatalogue($data);
-    }catch(Throwable $e){
-        $tag=storeFaultTag($e->getFile(),$e->getLine(),get_class($e).': '.$e->getMessage()).' #'.(int)$e->getCode();
-        error_log('StoreFault catalogue '.$tag);
-        $notice=($from_id==$admin) ? 'StoreFault '.$tag : 'نمایش فهرست خرید انجام نشد. کمی بعد دوباره تلاش کنید.';
-        if(!headers_sent()){
-            header('Content-Type: application/json');
-            echo json_encode(['method'=>'answerCallbackQuery','callback_query_id'=>(string)$callbackId,'text'=>$notice,'show_alert'=>true]);
-        }else alert($notice,true);
-    }
-    exit;
-}
-
-function storeCatalogueShow($title,$markup){
-    global $message_id,$from_id,$update;
-    // Catalogue keys already have their own Back destinations. They must not be
-    // inferred from an administrator's previous settings or customer group screen.
-    $payload=['chat_id'=>$from_id,'text'=>$title,'reply_markup'=>v2raystore_styleReplyMarkup($markup)];
-    $origin=$update->callback_query->message ?? null;
-    $res=null;
-    if(isset($origin->text) && ($origin->chat->id??0)==$from_id && $message_id){
-        $res=bot('editMessageText',$payload+['message_id'=>$message_id]);
-    }
-    if(empty($res->ok) && stripos((string)($res->description??''),'message is not modified')===false){
-        $res=bot('sendMessage',$payload);
-        if(empty($res->ok))throw new RuntimeException('Telegram', (int)($res->error_code??0));
-    }
-    eqAck();
-    exit;
-}
-
-function storeCatalogue($data){
-    global $botState,$userInfo,$admin,$from_id,$mainValues,$buttonValues,$message_id,$connection;
-    $v2raystorePurchaseRulesConfirmed = false;
-    if(preg_match('/^confirmPurchaseRules_(agentOneBuy|buySubscription|agentMuchBuy)$/', (string)$data, $purchaseRulesMatch)){
-        $data = $purchaseRulesMatch[1];
-        $v2raystorePurchaseRulesConfirmed = true;
-        if(($botState['sellState'] ?? 'off') != "on" && !($from_id == $admin || ($userInfo['isAdmin'] ?? false) == true)){
-            alert($mainValues['selling_is_off'] ?? 'فروش در حال حاضر بسته است.', true);
-            $startMessageText = function_exists('v2raystore_getMainText') ? v2raystore_getMainText('start_message', $mainValues['start_message'] ?? '') : ($mainValues['start_message'] ?? '');
-            editText($message_id, $startMessageText, getMainKeys(), null);
-            exit();
-        }
-    }
-    if(($data == "agentOneBuy" || $data=='buySubscription' || $data == "agentMuchBuy") && !$v2raystorePurchaseRulesConfirmed && !($from_id == $admin || ($userInfo['isAdmin'] ?? false) == true) && function_exists('v2raystore_purchaseRulesIsEnabled') && v2raystore_purchaseRulesIsEnabled()){
-        if(($botState['sellState'] ?? 'off') != "on"){
-            alert($mainValues['selling_is_off'] ?? 'فروش در حال حاضر بسته است.', true);
-            $startMessageText = function_exists('v2raystore_getMainText') ? v2raystore_getMainText('start_message', $mainValues['start_message'] ?? '') : ($mainValues['start_message'] ?? '');
-            editText($message_id, $startMessageText, getMainKeys(), null);
-            exit();
-        }
-        storeCatalogueShow(v2raystore_purchaseRulesMessage(), v2raystore_purchaseRulesKeyboard($data));
-        exit();
-    }
-    if(($data == "agentOneBuy" || $data=='buySubscription' || $data == "agentMuchBuy") && ($botState['sellState']=="on" || ($from_id == $admin || $userInfo['isAdmin'] == true))){
-        if(function_exists('v2raystore_orderCooldownCheck') && $from_id != $admin && empty($userInfo['isAdmin'])){
-            $cooldownAgent = function_exists('v2raystore_isAgentUser') && v2raystore_isAgentUser($userInfo);
-            $cooldownGate = v2raystore_orderCooldownCheck($from_id, false, $cooldownAgent);
-            if(empty($cooldownGate['ok'])){
-                alert('⏳ برای ثبت سفارش جدید باید ' . v2raystore_orderCooldownFormatRemaining($cooldownGate['remaining'] ?? 0) . ' صبر کنید؛ رسید سفارش قبلی ثبت شده است.', true);
-                exit();
-            }
-        }
-        if($botState['cartToCartState'] == "off" && $botState['walletState'] == "off"){
-            alert($mainValues['selling_is_off']);
-            exit();
-        }
-        if($data=="buySubscription") $buyType = "none";
-        elseif($data=="agentOneBuy") $buyType = "one";
-        elseif($data== "agentMuchBuy") $buyType = "much";
-        if(function_exists('v2raystore_agentCanStartPurchase')){
-            $agentGate = v2raystore_agentCanStartPurchase($userInfo ?? null, $buyType);
-            if(empty($agentGate['ok'])){
-                alert($agentGate['message'] ?? 'خرید نماینده فعلاً مجاز نیست.', true);
-                exit();
-            }
-        }
-    
-        $stmt = $connection->prepare("SELECT id,title,flag FROM `server_info` WHERE `active`=1 and `state` = 1 and `ucount` > 0 ORDER BY `id` ASC");
-        $stmt->execute();
-        $respd = $stmt->get_result();
-        $stmt->close();
-        if($respd->num_rows==0){
-            alert($mainValues['no_server_available']);
-            exit;
-        }
-        $keyboard = [];
-        while($cat = $respd->fetch_assoc()){
-            $id = intval($cat['id']);
-            if(function_exists('v2raystore_canUserBuyFromServer') && !v2raystore_canUserBuyFromServer($id, $from_id, $userInfo ?? null, $buyType)) continue;
-            $name = $cat['title'];
-            $flag = $cat['flag'];
-            $keyboard[] = ['text' => "$flag $name", 'callback_data' => "selectServer{$id}_{$buyType}"];
-        }
-        if(empty($keyboard)){
-            alert($mainValues['no_server_available'] ?? 'در حال حاضر سروری برای خرید فعال نیست.', true);
-            exit;
-        }
-        $keyboard = array_chunk($keyboard,1);
-        $keyboard[] = [['text'=>$buttonValues['back_to_main'],'callback_data'=>"mainMenu"]];
-        storeCatalogueShow($mainValues['buy_sub_select_location'], json_encode(['inline_keyboard'=>$keyboard]));
-    }
-    if(preg_match('/selectServer(?<serverId>\d+)_(?<buyType>\w+)/',$data, $match) && ($botState['sellState']=="on" || ($from_id == $admin || $userInfo['isAdmin'] == true)) ) {
-        if(function_exists('v2raystore_orderCooldownCheck') && $from_id != $admin && empty($userInfo['isAdmin'])){
-            $cooldownAgent = function_exists('v2raystore_isAgentUser') && v2raystore_isAgentUser($userInfo);
-            $cooldownGate = v2raystore_orderCooldownCheck($from_id, false, $cooldownAgent);
-            if(empty($cooldownGate['ok'])){
-                alert('⏳ برای ثبت سفارش جدید باید ' . v2raystore_orderCooldownFormatRemaining($cooldownGate['remaining'] ?? 0) . ' صبر کنید؛ رسید سفارش قبلی ثبت شده است.', true);
-                exit();
-            }
-        }
-        $sid = intval($match['serverId']);
-        if(function_exists('v2raystore_canUserBuyFromServer') && !v2raystore_canUserBuyFromServer($sid, $from_id, $userInfo ?? null, $match['buyType'])){
-            alert(function_exists('v2raystore_serverSaleClosedMessage') ? v2raystore_serverSaleClosedMessage() : 'فروش این سرور فعلاً بسته است.', true);
-            exit();
-        }
-
-        if(preg_match('/^renew(\d+)$/', $match['buyType'], $renewServerMatch)){
-            $renewOrderId = intval($renewServerMatch[1]);
-            $stmt = $connection->prepare("SELECT `server_id`, `userid`, `status` FROM `orders_list` WHERE `id` = ? LIMIT 1");
-            $stmt->bind_param("i", $renewOrderId);
-            $stmt->execute();
-            $renewOrderForServer = $stmt->get_result()->fetch_assoc();
-            $stmt->close();
-            if(!$renewOrderForServer || intval($renewOrderForServer['status'] ?? 0) != 1 || (intval($renewOrderForServer['userid']) != intval($from_id) && $from_id != $admin && ($userInfo['isAdmin'] ?? false) != true)){
-                alert($mainValues['config_not_found'] ?? 'کانفیگ پیدا نشد.', true);
-                exit();
-            }
-            if(intval($renewOrderForServer['server_id'] ?? 0) !== $sid){
-                alert('برای تمدید فقط پلن‌های همان سرور فعلی سرویس قابل انتخاب است. اگر می‌خواهی سرور را عوض کنی، اول تغییر لوکیشن بده.', true);
-                exit();
-            }
-            $stmt = $connection->prepare("SELECT `ucount`, `active`, `state` FROM `server_info` WHERE `id` = ? LIMIT 1");
-            $stmt->bind_param("i", $sid);
-            $stmt->execute();
-            $renewServerInfo = $stmt->get_result()->fetch_assoc();
-            $stmt->close();
-            if(!$renewServerInfo || intval($renewServerInfo['active'] ?? 0) != 1 || intval($renewServerInfo['state'] ?? 0) != 1 || intval($renewServerInfo['ucount'] ?? 0) <= 0){
-                alert('سرور فعلی ظرفیت ندارد. اول تغییر لوکیشن بده، بعد تمدید کن.', true);
-                exit();
-            }
-        }
-        
-        $stmt = $connection->prepare("SELECT * FROM `server_categories` WHERE `parent`=0 order by `id` asc");
-        $stmt->execute();
-        $respd = $stmt->get_result();
-        $stmt->close();
-        if($respd->num_rows == 0){
-            alert($mainValues['category_not_avilable'],true);exit;
-        }else{
-        
-            $keyboard = [];
-            while ($file = $respd->fetch_assoc()){
-                $id = $file['id'];
-                $name = $file['title'];
-                $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `server_id`=? and `catid`=? and `active`=1 AND COALESCE(`price`,0) != 0" . v2seg_planSql() . "");
-                $stmt->bind_param("ii", $sid, $id);
-                $stmt->execute();
-                $rowcount = $stmt->get_result()->num_rows; 
-                $stmt->close();
-                if($rowcount>0) $keyboard[] = ['text' => "$name", 'callback_data' => "selectCategory{$id}_{$sid}_{$match['buyType']}"];
-            }
-            if(empty($keyboard)){
-                alert($mainValues['category_not_avilable'],true);exit;
-            }
-
-            $backCallback = ($match['buyType'] == "one"?"agentOneBuy":($match['buyType'] == "much"?"agentMuchBuy":"buySubscription"));
-            if(preg_match('/^renew\d+$/', $match['buyType'])) $backCallback = 'mySubscriptions';
-            $keyboard[] = ['text' => $buttonValues['back_to_main'], 'callback_data' => $backCallback];
-            $keyboard = array_chunk($keyboard,1);
-            storeCatalogueShow($mainValues['buy_sub_select_category'], json_encode(['inline_keyboard'=>$keyboard]));
-        }
-
-    }
-    if(preg_match('/selectCategory(?<categoryId>\d+)_(?<serverId>\d+)_(?<buyType>\w+)/',$data,$match) && ($botState['sellState']=="on" || $from_id == $admin || $userInfo['isAdmin'] == true)) {
-        $call_id = intval($match['categoryId']);
-        $sid = intval($match['serverId']);
-        if(function_exists('v2raystore_canUserBuyFromServer') && !v2raystore_canUserBuyFromServer($sid, $from_id, $userInfo ?? null, $match['buyType'])){
-            alert(function_exists('v2raystore_serverSaleClosedMessage') ? v2raystore_serverSaleClosedMessage() : 'فروش این سرور فعلاً بسته است.', true);
-            exit();
-        }
-
-        if(preg_match('/^renew(\d+)$/', $match['buyType'], $renewCategoryMatch)){
-            $renewOrderId = intval($renewCategoryMatch[1]);
-            $stmt = $connection->prepare("SELECT `server_id`, `userid`, `status` FROM `orders_list` WHERE `id` = ? LIMIT 1");
-            $stmt->bind_param("i", $renewOrderId);
-            $stmt->execute();
-            $renewOrderForCategory = $stmt->get_result()->fetch_assoc();
-            $stmt->close();
-            if(!$renewOrderForCategory || intval($renewOrderForCategory['status'] ?? 0) != 1 || (intval($renewOrderForCategory['userid']) != intval($from_id) && $from_id != $admin && ($userInfo['isAdmin'] ?? false) != true)){
-                alert($mainValues['config_not_found'] ?? 'کانفیگ پیدا نشد.', true);
-                exit();
-            }
-            if(intval($renewOrderForCategory['server_id'] ?? 0) !== $sid){
-                alert('برای تمدید فقط پلن‌های همان سرور فعلی سرویس قابل انتخاب است. اگر می‌خواهی سرور را عوض کنی، اول تغییر لوکیشن بده.', true);
-                exit();
-            }
-            $stmt = $connection->prepare("SELECT `ucount`, `active`, `state` FROM `server_info` WHERE `id` = ? LIMIT 1");
-            $stmt->bind_param("i", $sid);
-            $stmt->execute();
-            $renewServerInfo = $stmt->get_result()->fetch_assoc();
-            $stmt->close();
-            if(!$renewServerInfo || intval($renewServerInfo['active'] ?? 0) != 1 || intval($renewServerInfo['state'] ?? 0) != 1 || intval($renewServerInfo['ucount'] ?? 0) <= 0){
-                alert('سرور فعلی ظرفیت ندارد. اول تغییر لوکیشن بده، بعد تمدید کن.', true);
-                exit();
-            }
-        }
-
-        $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `server_id`=? and `price` != 0 and COALESCE(`price`,0) != 0 and `catid`=? and `active`=1" . v2seg_planSql() . " order by `id` asc");
-        $stmt->bind_param("ii", $sid, $call_id);
-        $stmt->execute();
-        $respd = $stmt->get_result();
-        $stmt->close();
-        if($respd->num_rows==0){
-            alert($mainValues['no_plan_available'],true);exit; 
-        }else{
-            $keyboard = [];
-            while($file = $respd->fetch_assoc()){
-                $id = $file['id'];
-                $name = $file['title'];
-                $price = $file['price'];
-                if($userInfo['is_agent'] == true && ($match['buyType'] == "one" || $match['buyType'] == "much" || preg_match('/^renew\d+$/', $match['buyType']))){
-                    $price = function_exists('v2raystore_applyAgentPricing') ? v2raystore_applyAgentPricing($price, $userInfo, $id, $sid, $file['volume'] ?? 0, 1) : $price;
-                }
-                $price = v2seg_price($price);
-                $price = ($price == 0) ? 'رایگان' : number_format($price).' تومان ';
-                $keyboard[] = ['text' => "$name - $price", 'callback_data' => "selectPlan{$id}_{$call_id}_{$match['buyType']}"];
-            }
-            if($botState['plandelkhahState'] == "on" && $match['buyType'] != "much"){
-    	        $keyboard[] = ['text' => $mainValues['buy_custom_plan'], 'callback_data' => "selectCustomPlan{$call_id}_{$sid}_{$match['buyType']}"];
-            }
-            $keyboard[] = ['text' => $buttonValues['back_to_main'], 'callback_data' => "selectServer{$sid}_{$match['buyType']}"];
-            $keyboard = array_chunk($keyboard,1);
-            storeCatalogueShow($mainValues['buy_sub_select_plan'], json_encode(['inline_keyboard'=>$keyboard]));
-        }
-
-    }
-    alert($mainValues['selling_is_off'] ?? 'فروش بسته است.',true);
-}
-
 if(function_exists('v2raystore_pro_handle_bot_update')){
     v2raystore_pro_handle_bot_update();
 }
@@ -767,7 +484,7 @@ if(function_exists('v2raystore_isCartToCartReceiptStep') && isset($update->messa
     exit();
 }
 
-if(!isset($update->callback_query) && function_exists('v2raystore_processAutoApproveOrders')){
+if(function_exists('v2raystore_processAutoApproveOrders')){
     v2raystore_processAutoApproveOrders(false, 2);
 }
 if($data == 'autoApproveOrdersMenu' && ($from_id == $admin || $userInfo['isAdmin'] == true)){
@@ -2159,7 +1876,6 @@ if(preg_match('/^\/([Ss]tart)/', $text) or $text == $buttonValues['back_to_main'
         }
         sendMessage($startMessageText, getMainKeys(), null);
     }
-    exit();
 }
 if(preg_match('/^sendMessageToUser(\d+)/',$data,$match) && ($from_id == $admin || $userInfo['isAdmin'] == true) && $text != $buttonValues['cancel']){
     editText($message_id,'لطفاً متن پیام مورد نظر را ارسال کنید.');
@@ -4061,6 +3777,75 @@ if($userInfo['step'] == "editLockChannel" && ($from_id == $admin || $userInfo['i
     sendMessage($mainValues['the_bot_in_not_admin']);
 }
 
+$v2raystorePurchaseRulesConfirmed = false;
+if(preg_match('/^confirmPurchaseRules_(agentOneBuy|buySubscription|agentMuchBuy)$/', (string)$data, $purchaseRulesMatch)){
+    $data = $purchaseRulesMatch[1];
+    $v2raystorePurchaseRulesConfirmed = true;
+    if(($botState['sellState'] ?? 'off') != "on" && !($from_id == $admin || ($userInfo['isAdmin'] ?? false) == true)){
+        alert($mainValues['selling_is_off'] ?? 'فروش در حال حاضر بسته است.', true);
+        $startMessageText = function_exists('v2raystore_getMainText') ? v2raystore_getMainText('start_message', $mainValues['start_message'] ?? '') : ($mainValues['start_message'] ?? '');
+        editText($message_id, $startMessageText, getMainKeys(), null);
+        exit();
+    }
+}
+if(($data == "agentOneBuy" || $data=='buySubscription' || $data == "agentMuchBuy") && !$v2raystorePurchaseRulesConfirmed && !($from_id == $admin || ($userInfo['isAdmin'] ?? false) == true) && function_exists('v2raystore_purchaseRulesIsEnabled') && v2raystore_purchaseRulesIsEnabled()){
+    if(($botState['sellState'] ?? 'off') != "on"){
+        alert($mainValues['selling_is_off'] ?? 'فروش در حال حاضر بسته است.', true);
+        $startMessageText = function_exists('v2raystore_getMainText') ? v2raystore_getMainText('start_message', $mainValues['start_message'] ?? '') : ($mainValues['start_message'] ?? '');
+        editText($message_id, $startMessageText, getMainKeys(), null);
+        exit();
+    }
+    editText($message_id, v2raystore_purchaseRulesMessage(), v2raystore_purchaseRulesKeyboard($data), null);
+    exit();
+}
+if(($data == "agentOneBuy" || $data=='buySubscription' || $data == "agentMuchBuy") && ($botState['sellState']=="on" || ($from_id == $admin || $userInfo['isAdmin'] == true))){
+    if(function_exists('v2raystore_orderCooldownCheck') && $from_id != $admin && empty($userInfo['isAdmin'])){
+        $cooldownAgent = function_exists('v2raystore_isAgentUser') && v2raystore_isAgentUser($userInfo);
+        $cooldownGate = v2raystore_orderCooldownCheck($from_id, false, $cooldownAgent);
+        if(empty($cooldownGate['ok'])){
+            alert('⏳ برای ثبت سفارش جدید باید ' . v2raystore_orderCooldownFormatRemaining($cooldownGate['remaining'] ?? 0) . ' صبر کنید؛ رسید سفارش قبلی ثبت شده است.', true);
+            exit();
+        }
+    }
+    if($botState['cartToCartState'] == "off" && $botState['walletState'] == "off"){
+        alert($mainValues['selling_is_off']);
+        exit();
+    }
+    if($data=="buySubscription") $buyType = "none";
+    elseif($data=="agentOneBuy") $buyType = "one";
+    elseif($data== "agentMuchBuy") $buyType = "much";
+    if(function_exists('v2raystore_agentCanStartPurchase')){
+        $agentGate = v2raystore_agentCanStartPurchase($userInfo ?? null, $buyType);
+        if(empty($agentGate['ok'])){
+            alert($agentGate['message'] ?? 'خرید نماینده فعلاً مجاز نیست.', true);
+            exit();
+        }
+    }
+    
+    $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `active`=1 and `state` = 1 and `ucount` > 0 ORDER BY `id` ASC");
+    $stmt->execute();
+    $respd = $stmt->get_result();
+    $stmt->close();
+    if($respd->num_rows==0){
+        alert($mainValues['no_server_available']);
+        exit;
+    }
+    $keyboard = [];
+    while($cat = $respd->fetch_assoc()){
+        $id = intval($cat['id']);
+        if(function_exists('v2raystore_canUserBuyFromServer') && !v2raystore_canUserBuyFromServer($id, $from_id, $userInfo ?? null, $buyType)) continue;
+        $name = $cat['title'];
+        $flag = $cat['flag'];
+        $keyboard[] = ['text' => "$flag $name", 'callback_data' => "selectServer{$id}_{$buyType}"];
+    }
+    if(empty($keyboard)){
+        alert($mainValues['no_server_available'] ?? 'در حال حاضر سروری برای خرید فعال نیست.', true);
+        exit;
+    }
+    $keyboard = array_chunk($keyboard,1);
+    $keyboard[] = [['text'=>$buttonValues['back_to_main'],'callback_data'=>"mainMenu"]];
+    editText($message_id, $mainValues['buy_sub_select_location'], json_encode(['inline_keyboard'=>$keyboard]));
+}
 if($data=='createMultipleAccounts' && ($from_id == $admin || $userInfo['isAdmin'] == true)){
     $stmt = $connection->prepare("SELECT * FROM `server_info` WHERE `active`=1 and `ucount` > 0 ORDER BY `id` ASC");
     $stmt->execute();
@@ -6510,6 +6295,143 @@ if(preg_match('/^forwardToAll(?:\|(all|approved|buyers|access_code|active_config
         [['text'=>"📤 فوروارد بدون پین", 'callback_data'=>"yesSend2All" . $id, 'style'=>'primary'], ['text'=>"❌ لغو", 'callback_data'=>"noDontSend2all" . $id, 'style'=>'danger']]
     ]], JSON_UNESCAPED_UNICODE), 'HTML');
     exit();
+}
+if(preg_match('/selectServer(?<serverId>\d+)_(?<buyType>\w+)/',$data, $match) && ($botState['sellState']=="on" || ($from_id == $admin || $userInfo['isAdmin'] == true)) ) {
+    if(function_exists('v2raystore_orderCooldownCheck') && $from_id != $admin && empty($userInfo['isAdmin'])){
+        $cooldownAgent = function_exists('v2raystore_isAgentUser') && v2raystore_isAgentUser($userInfo);
+        $cooldownGate = v2raystore_orderCooldownCheck($from_id, false, $cooldownAgent);
+        if(empty($cooldownGate['ok'])){
+            alert('⏳ برای ثبت سفارش جدید باید ' . v2raystore_orderCooldownFormatRemaining($cooldownGate['remaining'] ?? 0) . ' صبر کنید؛ رسید سفارش قبلی ثبت شده است.', true);
+            exit();
+        }
+    }
+    $sid = intval($match['serverId']);
+    if(function_exists('v2raystore_canUserBuyFromServer') && !v2raystore_canUserBuyFromServer($sid, $from_id, $userInfo ?? null, $match['buyType'])){
+        alert(function_exists('v2raystore_serverSaleClosedMessage') ? v2raystore_serverSaleClosedMessage() : 'فروش این سرور فعلاً بسته است.', true);
+        exit();
+    }
+
+    if(preg_match('/^renew(\d+)$/', $match['buyType'], $renewServerMatch)){
+        $renewOrderId = intval($renewServerMatch[1]);
+        $stmt = $connection->prepare("SELECT `server_id`, `userid`, `status` FROM `orders_list` WHERE `id` = ? LIMIT 1");
+        $stmt->bind_param("i", $renewOrderId);
+        $stmt->execute();
+        $renewOrderForServer = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+        if(!$renewOrderForServer || intval($renewOrderForServer['status'] ?? 0) != 1 || (intval($renewOrderForServer['userid']) != intval($from_id) && $from_id != $admin && ($userInfo['isAdmin'] ?? false) != true)){
+            alert($mainValues['config_not_found'] ?? 'کانفیگ پیدا نشد.', true);
+            exit();
+        }
+        if(intval($renewOrderForServer['server_id'] ?? 0) !== $sid){
+            alert('برای تمدید فقط پلن‌های همان سرور فعلی سرویس قابل انتخاب است. اگر می‌خواهی سرور را عوض کنی، اول تغییر لوکیشن بده.', true);
+            exit();
+        }
+        $stmt = $connection->prepare("SELECT `ucount`, `active`, `state` FROM `server_info` WHERE `id` = ? LIMIT 1");
+        $stmt->bind_param("i", $sid);
+        $stmt->execute();
+        $renewServerInfo = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+        if(!$renewServerInfo || intval($renewServerInfo['active'] ?? 0) != 1 || intval($renewServerInfo['state'] ?? 0) != 1 || intval($renewServerInfo['ucount'] ?? 0) <= 0){
+            alert('سرور فعلی ظرفیت ندارد. اول تغییر لوکیشن بده، بعد تمدید کن.', true);
+            exit();
+        }
+    }
+        
+    $stmt = $connection->prepare("SELECT * FROM `server_categories` WHERE `parent`=0 order by `id` asc");
+    $stmt->execute();
+    $respd = $stmt->get_result();
+    $stmt->close();
+    if($respd->num_rows == 0){
+        alert($mainValues['category_not_avilable']);
+    }else{
+        
+        $keyboard = [];
+        while ($file = $respd->fetch_assoc()){
+            $id = $file['id'];
+            $name = $file['title'];
+            $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `server_id`=? and `catid`=? and `active`=1 AND COALESCE(`price`,0) != 0" . v2seg_planSql() . "");
+            $stmt->bind_param("ii", $sid, $id);
+            $stmt->execute();
+            $rowcount = $stmt->get_result()->num_rows; 
+            $stmt->close();
+            if($rowcount>0) $keyboard[] = ['text' => "$name", 'callback_data' => "selectCategory{$id}_{$sid}_{$match['buyType']}"];
+        }
+        if(empty($keyboard)){
+            alert($mainValues['category_not_avilable']);exit;
+        }
+        alert($mainValues['receive_categories']);
+
+        $backCallback = ($match['buyType'] == "one"?"agentOneBuy":($match['buyType'] == "much"?"agentMuchBuy":"buySubscription"));
+        if(preg_match('/^renew\d+$/', $match['buyType'])) $backCallback = 'mySubscriptions';
+        $keyboard[] = ['text' => $buttonValues['back_to_main'], 'callback_data' => $backCallback];
+        $keyboard = array_chunk($keyboard,1);
+        editText($message_id,$mainValues['buy_sub_select_category'], json_encode(['inline_keyboard'=>$keyboard]));
+    }
+
+}
+if(preg_match('/selectCategory(?<categoryId>\d+)_(?<serverId>\d+)_(?<buyType>\w+)/',$data,$match) && ($botState['sellState']=="on" || $from_id == $admin || $userInfo['isAdmin'] == true)) {
+    $call_id = intval($match['categoryId']);
+    $sid = intval($match['serverId']);
+    if(function_exists('v2raystore_canUserBuyFromServer') && !v2raystore_canUserBuyFromServer($sid, $from_id, $userInfo ?? null, $match['buyType'])){
+        alert(function_exists('v2raystore_serverSaleClosedMessage') ? v2raystore_serverSaleClosedMessage() : 'فروش این سرور فعلاً بسته است.', true);
+        exit();
+    }
+
+    if(preg_match('/^renew(\d+)$/', $match['buyType'], $renewCategoryMatch)){
+        $renewOrderId = intval($renewCategoryMatch[1]);
+        $stmt = $connection->prepare("SELECT `server_id`, `userid`, `status` FROM `orders_list` WHERE `id` = ? LIMIT 1");
+        $stmt->bind_param("i", $renewOrderId);
+        $stmt->execute();
+        $renewOrderForCategory = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+        if(!$renewOrderForCategory || intval($renewOrderForCategory['status'] ?? 0) != 1 || (intval($renewOrderForCategory['userid']) != intval($from_id) && $from_id != $admin && ($userInfo['isAdmin'] ?? false) != true)){
+            alert($mainValues['config_not_found'] ?? 'کانفیگ پیدا نشد.', true);
+            exit();
+        }
+        if(intval($renewOrderForCategory['server_id'] ?? 0) !== $sid){
+            alert('برای تمدید فقط پلن‌های همان سرور فعلی سرویس قابل انتخاب است. اگر می‌خواهی سرور را عوض کنی، اول تغییر لوکیشن بده.', true);
+            exit();
+        }
+        $stmt = $connection->prepare("SELECT `ucount`, `active`, `state` FROM `server_info` WHERE `id` = ? LIMIT 1");
+        $stmt->bind_param("i", $sid);
+        $stmt->execute();
+        $renewServerInfo = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+        if(!$renewServerInfo || intval($renewServerInfo['active'] ?? 0) != 1 || intval($renewServerInfo['state'] ?? 0) != 1 || intval($renewServerInfo['ucount'] ?? 0) <= 0){
+            alert('سرور فعلی ظرفیت ندارد. اول تغییر لوکیشن بده، بعد تمدید کن.', true);
+            exit();
+        }
+    }
+
+    $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `server_id`=? and `price` != 0 and COALESCE(`price`,0) != 0 and `catid`=? and `active`=1" . v2seg_planSql() . " order by `id` asc");
+    $stmt->bind_param("ii", $sid, $call_id);
+    $stmt->execute();
+    $respd = $stmt->get_result();
+    $stmt->close();
+    if($respd->num_rows==0){
+        alert($mainValues['no_plan_available']); 
+    }else{
+        alert($mainValues['receive_plans']);
+        $keyboard = [];
+        while($file = $respd->fetch_assoc()){
+            $id = $file['id'];
+            $name = $file['title'];
+            $price = $file['price'];
+            if($userInfo['is_agent'] == true && ($match['buyType'] == "one" || $match['buyType'] == "much" || preg_match('/^renew\d+$/', $match['buyType']))){
+                $price = function_exists('v2raystore_applyAgentPricing') ? v2raystore_applyAgentPricing($price, $userInfo, $id, $sid, $file['volume'] ?? 0, 1) : $price;
+            }
+            $price = v2seg_price($price);
+            $price = ($price == 0) ? 'رایگان' : number_format($price).' تومان ';
+            $keyboard[] = ['text' => "$name - $price", 'callback_data' => "selectPlan{$id}_{$call_id}_{$match['buyType']}"];
+        }
+        if($botState['plandelkhahState'] == "on" && $match['buyType'] != "much"){
+	        $keyboard[] = ['text' => $mainValues['buy_custom_plan'], 'callback_data' => "selectCustomPlan{$call_id}_{$sid}_{$match['buyType']}"];
+        }
+        $keyboard[] = ['text' => $buttonValues['back_to_main'], 'callback_data' => "selectServer{$sid}_{$match['buyType']}"];
+        $keyboard = array_chunk($keyboard,1);
+        editText($message_id,$mainValues['buy_sub_select_plan'], json_encode(['inline_keyboard'=>$keyboard]));
+    }
+
 }
 if(preg_match('/selectCustomPlan(?<categoryId>\d+)_(?<serverId>\d+)_(?<buyType>\w+)/',$data,$match) && ($botState['sellState']=="on" || $from_id == $admin || $userInfo['isAdmin'] == true)) {
     $call_id = $match['categoryId'];
@@ -10100,8 +10022,7 @@ if(preg_match('/freeTrial(\d+)_(?<buyType>\w+)/',$data,$match)) {
             }
         }else{
             $response = addUser($server_id, $uniqid, $protocol, $port, $expire_microdate, $remark, $volume, $netType, 'none', $rahgozar, $id); 
-            if(is_object($response) && ($response->success ?? null) === false
-                && empty($response->uncertain) && preg_match('/Duplicate email|Port already exists/', (string)($response->msg ?? ''))){
+            if(!$response->success){
                 if(strstr($response->msg, "Duplicate email")) $remark .= RandomString();
                 elseif(strstr($response->msg, "Port already exists")) $port = rand(1111,65000);
 
@@ -10110,17 +10031,15 @@ if(preg_match('/freeTrial(\d+)_(?<buyType>\w+)/',$data,$match)) {
         }
     }else {
         $response = addInboundAccount($server_id, $uniqid, $inbound_id, $expire_microdate, $remark, $volume, $limitip, null, $id); 
-        if(is_object($response) && ($response->success ?? null) === false && empty($response->uncertain)
-            && str_contains((string)($response->msg ?? ''), 'Duplicate email')){
-            $remark .= RandomString();
+        if(!$response->success){
+            if(strstr($response->msg, "Duplicate email")) $remark .= RandomString();
 
             $response = addInboundAccount($server_id, $uniqid, $inbound_id, $expire_microdate, $remark, $volume, $limitip, null, $id);
         }
     }
-    if(is_array($response)) $response = (object)$response;
     if(is_null($response)){
         if(isset($__v2raystoreReleaseTestReservation) && is_callable($__v2raystoreReleaseTestReservation)) $__v2raystoreReleaseTestReservation();
-        alert('پاسخ ساخت از پنل نرسید. تا بررسی نتیجه، درخواست را تکرار نکنید.', true);
+        alert('❌ | 🥺 گلم ، اتصال به سرور برقرار نیست لطفاً مدیر رو در جریان بزار ...');
         exit;
     }
 	if($response == "inbound not Found"){
@@ -10190,9 +10109,25 @@ if($subLink != "") $acc_text .= "
 
 \n🌐 subscription : <code>$subLink</code>";
     
-        // The shared QR sender handles missing GD, invalid images and unwritable
-        // temp files. A QR failure must not interrupt delivery or order storage.
-        $sendOk = v2raystore_sendQrLinkMessage($__v2raystoreTargetUid, $link, $acc_text, v2raystore_configSentKeyboard(), 'HTML');
+        $file = RandomString().".png";
+        $ecc = 'L'; 
+        $pixel_Size = 11;
+        $frame_Size = 0;
+        QRcode::png($link, $file, $ecc, $pixel_Size, $frame_Size);
+    	addBorderImage($file);
+    	
+    	
+        $backgroundImage = imagecreatefromjpeg("settings/QRCode.jpg");
+        $qrImage = imagecreatefrompng($file);
+        
+        $qrSize = array('width' => imagesx($qrImage), 'height' => imagesy($qrImage));
+        imagecopy($backgroundImage, $qrImage, 300, 300 , 0, 0, $qrSize['width'], $qrSize['height']);
+        imagepng($backgroundImage, $file);
+        imagedestroy($backgroundImage);
+        imagedestroy($qrImage);
+
+        $sendRes = sendPhoto($botUrl . $file, $acc_text,(function_exists('v2raystore_configSentKeyboard') ? v2raystore_configSentKeyboard() : json_encode(['inline_keyboard'=>[[['text'=>$buttonValues['back_to_main'],'callback_data'=>"mainMenu"]]]])),"HTML", $__v2raystoreTargetUid);
+        $sendOk = function_exists('v2raystore_telegramResponseOk') ? v2raystore_telegramResponseOk($sendRes) : true;
         if(!$sendOk){
             $sendRes = sendMessage($acc_text, (function_exists('v2raystore_configSentKeyboard') ? v2raystore_configSentKeyboard() : json_encode(['inline_keyboard'=>[[['text'=>$buttonValues['back_to_main'],'callback_data'=>"mainMenu"]]]])), "HTML", $__v2raystoreTargetUid);
             $sendOk = function_exists('v2raystore_telegramResponseOk') ? v2raystore_telegramResponseOk($sendRes) : true;
@@ -10203,7 +10138,7 @@ if($subLink != "") $acc_text .= "
             $sendOk = function_exists('v2raystore_telegramResponseOk') ? v2raystore_telegramResponseOk($sendRes) : true;
         }
         if($sendOk) $__v2raystoreTestSendOk = true;
-
+        unlink($file);
     }
     if(!$__v2raystoreTestSendOk && function_exists('v2raystore_reportSendMessage')){
         $safeRemark = function_exists('v2raystore_h') ? v2raystore_h($remark) : htmlspecialchars($remark, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -10247,7 +10182,6 @@ if($subLink != "") $acc_text .= "
     }else{
         if(isset($__v2raystoreTestReserved)) $__v2raystoreTestReserved = false;
     }    
-    exit();
 }
 if(preg_match('/^showMainButtonAns(\d+)/',$data,$match)){
     $stmt = $connection->prepare("SELECT * FROM `setting` WHERE `id` = ?");
