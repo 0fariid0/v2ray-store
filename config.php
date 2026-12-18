@@ -4512,6 +4512,95 @@ function v2raystore_rewardStats(){
     return $stats;
 }
 
+// Upgrade old installations in place. Optional diagnostics must never trigger
+// a second draw or prevent the normal order from completing.
+function v2rewardDrawColumns(){
+    global $connection;
+    static $ready=null;
+    if($ready!==null)return $ready;
+    if(v2raystore_schemaPatchDone('REWARD_DRAW_V1'))return $ready=true;
+    try{
+        $columns=$connection->query("SHOW COLUMNS FROM purchase_reward_logs");
+        $existing=array_column($columns->fetch_all(MYSQLI_ASSOC),'Field');
+        foreach(['reward_plan_id'=>'INT','chance_bp'=>'SMALLINT UNSIGNED','roll_bp'=>'SMALLINT UNSIGNED'] as $name=>$type){
+            if(in_array($name,$existing,true))continue;
+            try{
+                if(!$connection->query("ALTER TABLE purchase_reward_logs ADD COLUMN $name $type NULL"))return $ready=false;
+            }catch(mysqli_sql_exception $e){if($e->getCode()!==1060)throw $e;}
+        }
+        v2raystore_markSchemaPatchDone('REWARD_DRAW_V1');
+        return $ready=true;
+    }catch(Throwable $e){return $ready=false;}
+}
+
+function v2rewardAuditPage($offset){
+    global $connection;
+    v2raystore_ensurePurchaseRewardSchema();
+    $offset=max(0,(int)$offset);
+    $res=$connection->query("SELECT id,hash_id,user_id,type,price,plan_id,description,agent_bought,
+        COALESCE(NULLIF(auto_approved_date,0),NULLIF(sent_date,0),request_date) AS event_at
+        FROM pays WHERE state IN ('approved','paid') AND type IN ('BUY_SUB','RENEW_ACCOUNT','RENEW_SCONFIG')
+        ORDER BY event_at DESC,id DESC LIMIT $offset,6");
+    $rows=$res->fetch_all(MYSQLI_ASSOC);
+    $q=$connection->prepare("SELECT * FROM purchase_reward_logs WHERE pay_hash=? AND user_id=? AND event_type=? ORDER BY id DESC");
+    $cfg=v2raystore_getPurchaseRewardConfig();
+    $text="🎲 <b>بررسی خرید و تمدید</b>\nپرداخت‌های موفق، مستقل از دورهٔ برندگان\n";
+    if(!$rows)$text.="\nپرداختی یافت نشد.";
+    foreach(array_slice($rows,0,5) as $p){
+        $event=$p['type']==='BUY_SUB'?'purchase':'renew';
+        $q->bind_param('sis',$p['hash_id'],$p['user_id'],$event);
+        $q->execute();
+        $logs=$q->get_result()->fetch_all(MYSQLI_ASSOC);
+        $log=$logs[0]??[];
+        $meta=$p['type']==='RENEW_ACCOUNT'?v2raystore_renewMetaFromPay($p):[];
+        $plan=(int)($log['reward_plan_id']??($p['type']==='RENEW_ACCOUNT'?($meta['renew_plan_id']??$meta['selected_plan_id']??$meta['renew_snapshot']['fileid']??0):$p['plan_id']));
+        $text.="\n".($event==='purchase'?'🛒 خرید':'♻️ تمدید').' • '.jdate('Y/m/d H:i',(int)$p['event_at'],'','Asia/Tehran');
+        $text.="\nکد: <code>".v2raystore_h($p['hash_id'])."</code> • پلن: ".($plan?:'نامشخص');
+        if(!$logs){
+            $text.="\n▫️ نتیجه‌ای ثبت نشده؛ علت قطعی مشخص نیست.";
+            if(!empty($p['agent_bought']) && !$cfg['agent_enabled'])$text.="\nطبق تنظیمات فعلی، نماینده مشمول نیست.";
+            elseif($plan && $cfg['eligible_plan_ids'] && !in_array($plan,$cfg['eligible_plan_ids'],true))
+                $text.="\nطبق تنظیمات فعلی، این پلن مشمول نیست.";
+        }else{
+            $counts=[];
+            foreach($logs as $r){
+                $label=match($r['status']){
+                    'awarded'=>($r['prize_type']==='special'?'⭐ ویژه':'🎁 عادی').' • '.v2raystore_rewardFormatGb($r['volume_gb']).' گیگ',
+                    'processing'=>'⏳ پردازش ناتمام',
+                    'review'=>'⚠️ نیاز به بررسی پنل',
+                    'failed'=>'❌ خطای اعمال جایزه',
+                    'excluded'=>'⛔ خارج از شرایط',
+                    'missed'=>'🎲 برنده نشد',
+                    'empty'=>'📦 بدون موجودی ویژه',
+                    default=>'▫️ بدون جایزه'
+                };
+                $counts[$label]=($counts[$label]??0)+1;
+            }
+            if(count($logs)>1){
+                $text.="\n".count($logs)." سرویس";
+                foreach(array_slice($counts,0,5,true) as $label=>$n)$text.="\n$label × $n";
+                if(count($counts)>5)$text.="\n…";
+            }else{
+                $text.="\n".array_key_first($counts);
+                if(isset($log['roll_bp']))$text.=' • شانس '.v2raystore_rewardFormatGb($log['chance_bp']/100).'% • عدد قرعه '.v2raystore_rewardFormatGb($log['roll_bp']/100);
+                if(!empty($log['error_text']) && !in_array($log['status'],['missed','empty'],true)){
+                    preg_match('/^.{1,140}/us',trim($log['error_text']),$snippet);
+                    $text.="\n".v2raystore_h($snippet[0]??'');
+                }
+            }
+        }
+        $text.="\n";
+    }
+    $q->close();
+    $text.="\nعدد قرعه اگر کمتر یا مساوی شانس باشد، جایزهٔ ویژه از موجودی انتخاب می‌شود.";
+    $nav=[];
+    if($offset)$nav[]=['text'=>'قبلی','callback_data'=>'rewardAudit_'.max(0,$offset-5)];
+    if(count($rows)>5)$nav[]=['text'=>'بعدی','callback_data'=>'rewardAudit_'.($offset+5)];
+    $keys=$nav?[$nav]:[];
+    $keys[]=[['text'=>'🔄 تازه‌سازی','callback_data'=>'rewardAudit_'.$offset],['text'=>'⬅️ بازگشت','callback_data'=>'rewardSettings']];
+    return [$text,v2raystore_inlineKeyboardJson($keys)];
+}
+
 function v2raystore_rewardSettingsText(){
     $cfg = v2raystore_getPurchaseRewardConfig();
     $stats = v2raystore_rewardStats();
@@ -4536,6 +4625,7 @@ function v2raystore_rewardSettingsText(){
         "📊 درصد جایزه عادی: <b>{$normalPercent}% حجم همان خرید/تمدید</b>\n" .
         "   مثال با {$normalPercent}%: پلن 5 گیگ → <b>" . v2raystore_rewardFormatGb(5 * floatval($cfg['normal_percent']) / 100) . " گیگ</b> | پلن 10 گیگ → <b>" . v2raystore_rewardFormatGb(10 * floatval($cfg['normal_percent']) / 100) . " گیگ</b>\n" .
         "🎲 شانس پایه جایزه ویژه: <b>" . intval($cfg['special_chance']) . "%</b>\n" .
+        "🎯 شانس ویژه برای ۵ گیگ: <b>".v2raystore_rewardEffectiveSpecialChance($cfg['special_chance'],5)."%</b> • ۲۰ گیگ: <b>".v2raystore_rewardEffectiveSpecialChance($cfg['special_chance'],20)."%</b>\n" .
         "⭐ موجودی جوایز ویژه فعال: <b>" . intval($stats['special_remaining']) . " عدد</b>\n" .
         "🏆 جوایز ثبت‌شده در این دوره: <b>" . intval($stats['awarded_total']) . " عدد</b>\n\n" .
         "📈 شانس واقعی به‌صورت خودکار با حجم خرید/تمدید بیشتر می‌شود و در خریدهای حجیم‌تر، جوایز ویژه بزرگ‌تر وزن انتخاب بیشتری دارند.\n" .
@@ -4563,6 +4653,7 @@ function v2raystore_rewardSettingsKeyboard(){
         [['text'=>'🎲 شانس پایه ویژه: ' . intval($cfg['special_chance']) . '%', 'callback_data'=>'rewardSetChance']],
         [['text'=>'➕ افزودن جایزه ویژه محدود', 'callback_data'=>'rewardAddSpecial']],
         [['text'=>'⭐ مدیریت جوایز ویژه', 'callback_data'=>'rewardPrizes']],
+        [['text'=>'🎲 بررسی خرید و تمدیدهای اخیر', 'callback_data'=>'rewardAudit_0','style'=>'primary']],
         [['text'=>'👥 لیست دریافت‌کنندگان جایزه', 'callback_data'=>'rewardWinners_0']],
         [['text'=>'« بازگشت به پرداخت و درآمد', 'callback_data'=>'adminPaymentsMenu']],
     ]], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -4621,12 +4712,17 @@ function v2raystore_rewardResolvePlanId($order, $payHash = '', $userId = 0, $pre
     $userId = intval($userId);
     if(!$preferPaymentPlan && $planId > 0) return $planId;
     if($payHash !== '' && $userId > 0 && isset($connection) && ($connection instanceof mysqli)){
-        $stmt = @$connection->prepare("SELECT `plan_id` FROM `pays` WHERE `hash_id`=? AND `user_id`=? ORDER BY `id` DESC LIMIT 1");
+        $stmt = @$connection->prepare("SELECT `type`,`description`,`plan_id` FROM `pays` WHERE `hash_id`=? AND `user_id`=? ORDER BY `id` DESC LIMIT 1");
         if($stmt){
             $stmt->bind_param('si', $payHash, $userId);
             $stmt->execute();
             $row = $stmt->get_result()->fetch_assoc();
             $stmt->close();
+            // RENEW_ACCOUNT stores the order ID in pays.plan_id, unlike RENEW_SCONFIG.
+            if(($row['type']??'')==='RENEW_ACCOUNT'){
+                $meta=v2raystore_renewMetaFromPay($row);
+                return (int)(($meta['renew_plan_id']??0) ?: (($meta['selected_plan_id']??0) ?: $planId));
+            }
             $paidPlanId = intval($row['plan_id'] ?? 0);
             if($paidPlanId > 0) return $paidPlanId;
         }
@@ -4758,11 +4854,9 @@ function v2raystore_rewardWinnersPage($offset = 0){
     return ['text'=>$text, 'keyboard'=>json_encode(['inline_keyboard'=>$keys], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)];
 }
 
-function v2raystore_rewardReserveSpecialPrize($chance, $qualifyingVolumeGb = 0){
+// The eligibility roll has already been made and recorded by rewardMaybeAward.
+function v2raystore_rewardReserveSpecialPrize($qualifyingVolumeGb){
     global $connection;
-    if(!v2raystore_ensurePurchaseRewardSchema()) return null;
-    $chance = max(0, min(100, floatval($chance)));
-    if($chance <= 0 || v2raystore_rewardRandomInt(1,10000) > intval(round($chance * 100))) return null;
     $qualifyingVolumeGb = max(0, floatval($qualifyingVolumeGb));
 
     for($attempt=0; $attempt<4; $attempt++){
@@ -4825,6 +4919,55 @@ function v2raystore_rewardReleaseSpecialPrize($prizeId){
     if($stmt){ $stmt->bind_param('ii',$now,$prizeId); $stmt->execute(); $stmt->close(); }
 }
 
+function v2rewardCentralQuota($order,$server){
+    $uuid=trim((string)$order['uuid']);
+    if($uuid===''||$uuid==='0')return ['ok'=>false,'message'=>'شناسهٔ سرویس معتبر نیست.'];
+    $mail=(string)$order['remark'];
+    $matches=static function($client,$mail)use($uuid){
+        return is_array($client) && $mail!=='' && ($client['email']??null)===$mail &&
+            in_array($uuid,[$client['uuid']??null,$client['password']??null],true);
+    };
+    $get=static function($mail)use($server){
+        if($mail==='')return null;
+        $r=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/get/'.rawurlencode($mail));
+        return ($r['success']??false)===true?($r['obj']['client']??null):null;
+    };
+    $client=$get($mail);
+    if(!$matches($client,$mail)){
+        $identity=v2id_resolve((int)$order['server_id'],$uuid,$mail,null,$server);
+        $mail=(string)($identity['email']??'');
+        $client=$get($mail);
+    }
+    if(!$matches($client,$mail))return ['ok'=>false,'message'=>'شناسهٔ کانفیگ روی پنل تأیید نشد.'];
+    $total=filter_var($client['totalGB']??null,FILTER_VALIDATE_INT);
+    if($total===false||$total<0)return ['ok'=>false,'message'=>'سقف حجم سرویس از پنل دریافت نشد.'];
+    return ['ok'=>true,'unlimited'=>$total===0,'server_type'=>'sanaei_new','total_bytes'=>$total,'client'=>$client,'server'=>$server];
+}
+
+function v2rewardCentralAdd($order,$quota,$gb){
+    $client=$quota['client'];
+    $server=$quota['server'];
+    if(!$server||!isset($client['expiryTime'],$client['enable'])||$quota['total_bytes']<=0)
+        return ['ok'=>false,'message'=>'اطلاعات پنل برای افزایش حجم کامل نیست.'];
+    $bytes=(int)floor($gb*1073741824);
+    if($bytes<=0||$quota['total_bytes']>PHP_INT_MAX-$bytes)return ['ok'=>false,'message'=>'حجم هدیه معتبر نیست.'];
+    $payload=v2safeClientPayload($client);
+    $payload['totalGB']=$quota['total_bytes']+$bytes;
+    // One absolute write. If the reply is lost, check the exact target;
+    // never add the amount again or give the same stock to a second winner.
+    $review=['ok'=>false,'uncertain'=>true,'message'=>'نتیجهٔ ثبت حجم هدیه قطعی نیست؛ حجم پنل بررسی شود.'];
+    try{
+        $reply=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/update/'.rawurlencode($client['email']),'POST',$payload);
+        if(($reply['success']??null)===false)return ['ok'=>false,'message'=>'پنل افزایش حجم را نپذیرفت.'];
+        $after=v2rewardCentralQuota($order,$server);
+        if(empty($after['ok'])||$after['total_bytes']!==$payload['totalGB']||!empty($reply['obj']['nodePending']))return $review;
+        foreach(['email','uuid','password','subId','expiryTime','enable'] as $k){
+            if(($client[$k]??null)!==($after['client'][$k]??null))return $review;
+        }
+    }catch(Throwable $e){return $review;}
+    return ['ok'=>true,'added_bytes'=>$bytes];
+}
+
 function v2raystore_rewardInspectOrderQuota($order){
     global $connection;
     if(!is_array($order)) return ['ok'=>false,'message'=>'اطلاعات سفارش معتبر نیست.'];
@@ -4834,12 +4977,11 @@ function v2raystore_rewardInspectOrderQuota($order){
     $remark = trim((string)($order['remark'] ?? ''));
     if($serverId <= 0) return ['ok'=>false,'message'=>'سرور سفارش نامعتبر است.'];
 
-    $stmt = $connection->prepare("SELECT `type` FROM `server_config` WHERE `id`=? LIMIT 1");
-    if(!$stmt) return ['ok'=>false,'message'=>'تنظیمات سرور قابل خواندن نیست.'];
-    $stmt->bind_param('i',$serverId); $stmt->execute(); $server=$stmt->get_result()->fetch_assoc(); $stmt->close();
+    $server=v2raystore_orderServerConfig($serverId);
     if(!$server) return ['ok'=>false,'message'=>'سرور سفارش پیدا نشد.'];
     $serverType = (string)($server['type'] ?? '');
 
+    if($serverType==='sanaei_new')return v2rewardCentralQuota($order,$server);
     if($serverType === 'marzban'){
         $info = getMarzbanUser($serverId, $remark);
         if(!$info || !is_object($info) || (!property_exists($info,'data_limit') && !property_exists($info,'username'))){
@@ -4852,9 +4994,6 @@ function v2raystore_rewardInspectOrderQuota($order){
     $json = getJson($serverId);
     if(!$json || !isset($json->obj)) return ['ok'=>false,'message'=>'دریافت اطلاعات پنل ناموفق بود.'];
     $rows = function_exists('v2raystore_panelListFromGetJson') ? v2raystore_panelListFromGetJson($json) : (is_array($json->obj) ? $json->obj : [$json->obj]);
-    $identity=$serverType==='sanaei_new'?v2id_resolve($serverId,$uuid,$remark,$rows):null;
-    if($serverType==='sanaei_new'&&!$identity)return ['ok'=>false,'message'=>'شناسایی کلاینت ناموفق بود.'];
-    if($identity)$remark=$identity['email'];
     $passes = $inboundId > 0 ? [$inboundId, 0] : [0];
     foreach($passes as $wantedInbound){
         foreach($rows as $row){
@@ -4867,7 +5006,7 @@ function v2raystore_rewardInspectOrderQuota($order){
                 if(!is_array($client)) continue;
                 $cid = function_exists('v2raystore_panelClientIdentity') ? v2raystore_panelClientIdentity($client) : (string)($client['id'] ?? ($client['password'] ?? ''));
                 $email = trim((string)($client['email'] ?? ''));
-                if($serverType==='sanaei_new' ? $email!==$remark : ($cid !== $uuid && ($remark === '' || v2id_name($email)!==v2id_name($remark)))) continue;
+                if($cid !== $uuid && ($remark === '' || v2id_name($email)!==v2id_name($remark))) continue;
 
                 if($inboundId > 0){
                     $clientTotal = intval($client['totalGB'] ?? 0);
@@ -4904,25 +5043,34 @@ function v2raystore_rewardApplyVolumeToOrder($order, $volumeGb){
     $uuid = (string)($order['uuid'] ?? '');
     $remark = (string)($order['remark'] ?? '');
     $serverType = (string)($quota['server_type'] ?? '');
-    if($serverType === 'marzban'){
-        $response = editMarzbanConfig($serverId, ['remark'=>$remark, 'plus_volume'=>$volumeGb]);
+    if($serverType==='sanaei_new'){
+        $result=v2rewardCentralAdd($order,$quota,$volumeGb);
+        if(empty($result['ok']))return $result;
     }else{
-        $response = $inboundId > 0
-            ? editClientTraffic($serverId, $inboundId, $uuid, $volumeGb, 0, null)
-            : editInboundTraffic($serverId, $uuid, $volumeGb, 0, null);
-    }
-    if(is_null($response)) return ['ok'=>false,'message'=>'اتصال به پنل برای افزودن جایزه برقرار نشد.'];
-    $success = function_exists('v2raystore_panelActionSucceeded') ? v2raystore_panelActionSucceeded($response) : (is_object($response) ? (!isset($response->success) || !empty($response->success)) : false);
-    if(!$success){
-        $err = function_exists('v2raystore_panelActionErrorMessage') ? v2raystore_panelActionErrorMessage($response,'نامشخص') : 'نامشخص';
-        return ['ok'=>false,'message'=>'پنل افزودن حجم جایزه را نپذیرفت: ' . $err];
+        if($serverType === 'marzban'){
+            $response = editMarzbanConfig($serverId, ['remark'=>$remark, 'plus_volume'=>$volumeGb]);
+        }else{
+            $response = $inboundId > 0
+                ? editClientTraffic($serverId, $inboundId, $uuid, $volumeGb, 0, null)
+                : editInboundTraffic($serverId, $uuid, $volumeGb, 0, null);
+        }
+        if(is_null($response)) return ['ok'=>false,'message'=>'اتصال به پنل برای افزودن جایزه برقرار نشد.'];
+        $success = function_exists('v2raystore_panelActionSucceeded') ? v2raystore_panelActionSucceeded($response) : (is_object($response) ? (!isset($response->success) || !empty($response->success)) : false);
+        if(!$success){
+            $err = function_exists('v2raystore_panelActionErrorMessage') ? v2raystore_panelActionErrorMessage($response,'نامشخص') : 'نامشخص';
+            return ['ok'=>false,'message'=>'پنل افزودن حجم جایزه را نپذیرفت: ' . $err];
+        }
     }
     $orderId = intval($order['id'] ?? 0);
-    if($orderId > 0){
-        $stmt = $connection->prepare("UPDATE `orders_list` SET `notif`=0 WHERE `id`=? LIMIT 1");
-        if($stmt){ $stmt->bind_param('i',$orderId); $stmt->execute(); $stmt->close(); }
+    if($orderId>0){
+        try{
+            $stmt=$connection->prepare("UPDATE orders_list SET notif=0 WHERE id=? LIMIT 1");
+            $stmt->bind_param('i',$orderId);
+            $stmt->execute();
+            $stmt->close();
+        }catch(Throwable $e){/* A notification reset cannot reverse an applied gift. */}
     }
-    return ['ok'=>true];
+    return $result??['ok'=>true];
 }
 
 function v2raystore_rewardMaybeAward($eventType, $payHash, $orderId, $userId, $paidAmount = 0, $orderOverride = null, $qualifyingVolumeGb = null){
@@ -4969,62 +5117,94 @@ function v2raystore_rewardMaybeAward($eventType, $payHash, $orderId, $userId, $p
             $isAgentPurchase = intval($agentRow['agent_bought'] ?? 0) === 1;
         }
     }
-    if($isAgentPurchase && empty($cfg['agent_enabled'])){
-        return ['ok'=>true,'skipped'=>true,'message'=>'جایزه نماینده‌ها خاموش است.'];
-    }
-    if(intval($order['status'] ?? 0) != 1) return ['ok'=>true,'skipped'=>true,'message'=>'سرویس غیرفعال مشمول جایزه نیست.'];
-    // For renewals, the paid renewal plan is authoritative; the old order may still carry its previous plan ID in legacy paths.
     $rewardPlanId = v2raystore_rewardResolvePlanId($order, $payHash, $userId, $eventType === 'renew');
     $eligiblePlanIds = $cfg['eligible_plan_ids'] ?? [];
-    if(!empty($eligiblePlanIds) && ($rewardPlanId <= 0 || !in_array($rewardPlanId, $eligiblePlanIds, true))){
-        return ['ok'=>true,'skipped'=>true,'message'=>'این پلن در فهرست پلن‌های مشمول جایزه نیست.','plan_id'=>$rewardPlanId];
-    }
     $remark = trim((string)($order['remark'] ?? ''));
     $now = time();
+    $excluded='';
+    if($isAgentPurchase && empty($cfg['agent_enabled']))$excluded='جایزهٔ نماینده‌ها غیرفعال است.';
+    elseif(intval($order['status']??0)!==1)$excluded='سرویس غیرفعال است.';
+    elseif($eligiblePlanIds && !in_array($rewardPlanId,$eligiblePlanIds,true))$excluded='پلن در فهرست مشمولان نیست.';
+    $status=$excluded!==''?'excluded':'processing';
+    $drawColumns=v2rewardDrawColumns();
+    $claim=$connection->prepare("INSERT IGNORE INTO purchase_reward_logs
+        (user_id,order_id,pay_hash,event_type,remark,status,error_text,created_at)
+        VALUES(?,?,?,?,?,?,?,?)");
+    $claim->bind_param('iisssssi',$userId,$orderId,$payHash,$eventType,$remark,$status,$excluded,$now);
+    if(!$claim->execute())throw new RuntimeException('ثبت قفل جایزه ناموفق بود.');
+    $logId=(int)$claim->insert_id;
+    $claimed=$claim->affected_rows===1;
+    $claim->close();
+    if(!$claimed)return ['ok'=>true,'skipped'=>true,'duplicate'=>true,'message'=>'این پرداخت قبلاً بررسی شده است.'];
 
-    // Claim this payment/order/event once. INSERT IGNORE + unique key prevents duplicate gifts.
-    // Use a compact direct INSERT to avoid driver differences around DECIMAL bind types.
-    $safePayHash = $connection->real_escape_string($payHash);
-    $safeEvent = $connection->real_escape_string($eventType);
-    $safeRemark = $connection->real_escape_string($remark);
-    $insertOk = @($connection->query("INSERT IGNORE INTO `purchase_reward_logs` (`user_id`,`order_id`,`pay_hash`,`event_type`,`prize_type`,`prize_id`,`volume_gb`,`remark`,`status`,`created_at`,`awarded_at`) VALUES ({$userId},{$orderId},'{$safePayHash}','{$safeEvent}','',0,0,'{$safeRemark}','processing',{$now},0)"));
-    if(!$insertOk) return ['ok'=>false,'skipped'=>true,'message'=>'ثبت قفل جایزه ناموفق بود.'];
-    if(intval($connection->affected_rows) <= 0) return ['ok'=>true,'skipped'=>true,'duplicate'=>true,'message'=>'جایزه این تراکنش قبلاً پردازش شده است.'];
-    $logId = intval($connection->insert_id);
+    $qualifyingVolumeGb=v2raystore_rewardResolveQualifyingVolumeGb(array_replace($order,['fileid'=>$rewardPlanId]),$qualifyingVolumeGb);
+    $normalVolumeGb=$cfg['normal_enabled']?v2raystore_rewardNormalVolumeGb($qualifyingVolumeGb,$cfg['normal_percent']):0.0;
+    $effectiveSpecialChance=v2raystore_rewardEffectiveSpecialChance($cfg['special_chance'],$qualifyingVolumeGb);
+    $chanceBp=(int)round($effectiveSpecialChance*100);
+    $roll=$excluded==='' && $chanceBp>0?v2raystore_rewardRandomInt(1,10000):null;
+    if($drawColumns){
+        $stmt=$connection->prepare('UPDATE purchase_reward_logs SET reward_plan_id=?,chance_bp=?,roll_bp=? WHERE id=?');
+        $stmt->bind_param('iiii',$rewardPlanId,$chanceBp,$roll,$logId);
+        $stmt->execute();$stmt->close();
+    }
+    if($excluded!=='')return ['ok'=>true,'skipped'=>true,'message'=>$excluded,'plan_id'=>$rewardPlanId];
 
-    $qualifyingVolumeGb = v2raystore_rewardResolveQualifyingVolumeGb($order, $qualifyingVolumeGb);
-    $normalVolumeGb = !empty($cfg['normal_enabled']) ? v2raystore_rewardNormalVolumeGb($qualifyingVolumeGb, $cfg['normal_percent']) : 0.0;
-    $effectiveSpecialChance = v2raystore_rewardEffectiveSpecialChance($cfg['special_chance'], $qualifyingVolumeGb);
-    $special = v2raystore_rewardReserveSpecialPrize($effectiveSpecialChance, $qualifyingVolumeGb);
-    $prizeType = $special ? 'special' : 'normal';
-    $prizeId = $special ? intval($special['id']) : 0;
-    $volumeGb = $special ? floatval($special['volume_gb']) : $normalVolumeGb;
-
-    if($volumeGb <= 0){
-        if($prizeId > 0) v2raystore_rewardReleaseSpecialPrize($prizeId);
-        $reason = empty($cfg['normal_enabled']) ? 'جایزه عادی خاموش بود و در قرعه ویژه نیز برنده نشد.' : 'برای این قرعه جایزه عادی/ویژه قابل اعمال وجود نداشت.';
-        $stmt = $connection->prepare("UPDATE `purchase_reward_logs` SET `status`='skipped', `prize_type`=?, `prize_id`=?, `volume_gb`=?, `error_text`=? WHERE `id`=?");
-        if($stmt){ $stmt->bind_param('sidsi',$prizeType,$prizeId,$volumeGb,$reason,$logId); $stmt->execute(); $stmt->close(); }
+    $hit=$roll!==null && $roll<=$chanceBp;
+    $special=$hit?v2raystore_rewardReserveSpecialPrize($qualifyingVolumeGb):null;
+    $prizeType=$special?'special':'normal';
+    $prizeId=$special?(int)$special['id']:0;
+    $volumeGb=$special?(float)$special['volume_gb']:$normalVolumeGb;
+    $stmt=$connection->prepare("UPDATE purchase_reward_logs SET prize_type=?,prize_id=?,volume_gb=? WHERE id=?");
+    $stmt->bind_param('sidi',$prizeType,$prizeId,$volumeGb,$logId);
+    $stmt->execute();$stmt->close();
+    if($volumeGb<=0){
+        $status=$hit?'empty':($roll!==null?'missed':'skipped');
+        $reason=$hit?'جایزه ویژه قابل رزرو نبود.':($roll!==null?'در قرعه ویژه برنده نشد.':'شانس ویژه و حجم جایزه عادی صفر است.');
+        $stmt=$connection->prepare("UPDATE purchase_reward_logs SET status=?,error_text=? WHERE id=?");
+        $stmt->bind_param('ssi',$status,$reason,$logId);$stmt->execute();$stmt->close();
         return ['ok'=>true,'skipped'=>true,'message'=>$reason];
     }
 
-    $apply = v2raystore_rewardApplyVolumeToOrder($order, $volumeGb);
-    if(empty($apply['ok'])){
-        if($prizeId > 0) v2raystore_rewardReleaseSpecialPrize($prizeId);
-        $status = !empty($apply['skip']) ? 'skipped' : 'failed';
-        $reason = trim((string)($apply['message'] ?? 'افزودن حجم جایزه ناموفق بود.'));
-        $stmt = $connection->prepare("UPDATE `purchase_reward_logs` SET `status`=?, `prize_type`=?, `prize_id`=?, `volume_gb`=?, `error_text`=? WHERE `id`=?");
-        if($stmt){ $stmt->bind_param('ssidsi',$status,$prizeType,$prizeId,$volumeGb,$reason,$logId); $stmt->execute(); $stmt->close(); }
-        if($status === 'failed' && function_exists('v2raystore_reportEvent')){
-            v2raystore_reportEvent('⚠️ خطای اعمال جایزه حجم', "🆔 کاربر: <code>{$userId}</code>\n🧾 سفارش: <code>{$orderId}</code>\n🔮 سرویس: <code>" . htmlspecialchars($remark, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . "</code>\n🎁 جایزه: <b>" . v2raystore_rewardFormatGb($volumeGb) . " گیگ</b>\n📝 " . htmlspecialchars($reason, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), null, 'reward_failed');
+    $guard=null;
+    try{
+        if($orderId>0){
+            $guard=v2safeLock($orderId);
+            $fresh=$guard?v2safeOrder($orderId):null;
+            if(!$fresh || $fresh['status']!=1 || $fresh['userid']!=$userId || $fresh['server_id']!=$order['server_id'] || $fresh['uuid']!==$order['uuid'])
+                throw new RuntimeException('سرویس تغییر کرده یا در حال پردازش است.');
+            $order=$fresh;
         }
-        return ['ok'=>false,'skipped'=>($status==='skipped'),'message'=>$reason];
+        $apply=v2raystore_rewardApplyVolumeToOrder($order,$volumeGb);
+    }catch(Throwable $e){
+        $apply=['ok'=>false,'message'=>'بررسی سرویس یا اعمال جایزه انجام نشد.'];
+    }
+    if(empty($apply['ok'])){
+        if($prizeId>0 && empty($apply['uncertain']))v2raystore_rewardReleaseSpecialPrize($prizeId);
+        $status=!empty($apply['uncertain'])?'review':(!empty($apply['skip'])?'excluded':'failed');
+        $reason=(string)($apply['message']??'افزودن حجم جایزه ناموفق بود.');
+        $stmt=$connection->prepare("UPDATE purchase_reward_logs SET status=?,error_text=? WHERE id=?");
+        $stmt->bind_param('ssi',$status,$reason,$logId);$stmt->execute();$stmt->close();
+        if($status!=='excluded' && function_exists('v2raystore_reportEvent')){
+            v2raystore_reportEvent('⚠️ بررسی جایزه حجم',"کد پرداخت: <code>".v2raystore_h($payHash)."</code>\nسفارش: $orderId\nحجم: $volumeGb گیگ\n".v2raystore_h($reason),null,'reward_failed');
+        }
+        return ['ok'=>false,'skipped'=>$status==='excluded','message'=>$reason];
     }
 
     $awardedAt = time();
     $stmt = $connection->prepare("UPDATE `purchase_reward_logs` SET `status`='awarded', `prize_type`=?, `prize_id`=?, `volume_gb`=?, `error_text`=NULL, `awarded_at`=? WHERE `id`=?");
     if($stmt){ $stmt->bind_param('sidii',$prizeType,$prizeId,$volumeGb,$awardedAt,$logId); $stmt->execute(); $stmt->close(); }
 
+    // Account only for our verified delta. Do not copy any independent changes
+    // to the expected state used by cancellation.
+    if($eventType==='renew' && $orderId>0 && isset($apply['added_bytes'])){
+        $key='RENEW_AFTER_'.$payHash;
+        $expected=json_decode(v2raystore_getSettingValue($key,''),true);
+        if(isset($expected['total']) && $expected['server']==$order['server_id']){
+            $expected['total']+=(int)$apply['added_bytes'];
+            v2raystore_setSettingValue($key,json_encode($expected));
+        }
+    }
+    unset($guard);
     $gbText = v2raystore_rewardFormatGb($volumeGb);
     $safeRemarkHtml = htmlspecialchars($remark, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     $action = $eventType === 'renew' ? 'تمدید' : 'خرید';

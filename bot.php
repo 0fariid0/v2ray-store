@@ -2530,6 +2530,11 @@ if(
     sendMessage(v2raystore_rewardSettingsText(), v2raystore_rewardSettingsKeyboard(), 'HTML');
     exit();
 }
+if(preg_match('/^rewardAudit_([0-9]{1,8})$/D',(string)($data??''),$auditMatch) && ($from_id==$admin || !empty($userInfo['isAdmin']))){
+    [$auditText,$auditKeys]=v2rewardAuditPage((int)$auditMatch[1]);
+    editText($message_id,$auditText,$auditKeys,'HTML');
+    exit();
+}
 if($data=="rewardSettings" && ($from_id == $admin || $userInfo['isAdmin'] == true)){
     editText($message_id, v2raystore_rewardSettingsText(), v2raystore_rewardSettingsKeyboard(), 'HTML');
     exit();
