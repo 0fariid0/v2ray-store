@@ -5341,6 +5341,10 @@ if($userInfo['step'] == "updateSubConfigsBySub" && ($from_id == $admin || $userI
     }
 
     $found = function_exists('farid_findSubOrderIdsByInput') ? farid_findSubOrderIdsByInput($subRaw) : ['ids'=>[], 'orders_count'=>0];
+    if(!empty($found['timeout'])){
+        sendMessage('پاسخ پنل کامل نشد. هیچ تغییری اعمال نشد؛ دوباره تلاش کنید.',$removeKeyboard);
+        setUser();exit();
+    }
     $ids = $found['ids'] ?? [];
     $ordersCount = intval($found['orders_count'] ?? count($ids));
     if(empty($ids)){
@@ -12129,8 +12133,8 @@ if($data == 'mySubscriptions' || $data == "agentConfigsList" || preg_match('/^(c
     // نمایش کانفیگ‌های کاربر/نماینده نباید به روشن بودن فروش وابسته باشد.
     // فروش ممکن است بسته باشد، اما کاربر باید بتواند سرویس‌های قبلی خود را ببیند.
     $results_per_page = 50;
-    $isAgentConfigList = ($data == "agentConfigsList") || (isset($match[1]) && $match[1] == "changeAgentOrder");
-    $page = isset($match[2]) ? intval($match[2]) : 1;
+    $isAgentConfigList = $data==='agentConfigsList' || str_starts_with($data,'changeAgentOrder');
+    $page = preg_match('/^change(?:AgentOrder|OrdersPage)([0-9]+)$/D',$data,$paging)?(int)$paging[1]:1;
     if($page < 1) $page = 1;
 
     if($isAgentConfigList){
@@ -12138,7 +12142,7 @@ if($data == 'mySubscriptions' || $data == "agentConfigsList" || preg_match('/^(c
     }else{
         $stmt = $connection->prepare("SELECT COUNT(*) AS cnt FROM `orders_list` WHERE `userid`=? AND `status`=1 AND `agent_bought` = 0");
     }
-    $stmt->bind_param("i", $from_id);
+    $stmt->bind_param("s", $from_id);
     $stmt->execute();
     $number_of_result = intval($stmt->get_result()->fetch_assoc()['cnt'] ?? 0);
     $stmt->close();
@@ -12168,11 +12172,11 @@ if($data == 'mySubscriptions' || $data == "agentConfigsList" || preg_match('/^(c
     $page_first_result = ($page - 1) * $results_per_page;
 
     if($isAgentConfigList){
-        $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid`=? AND `status`=1 ORDER BY `id` DESC LIMIT ?, ?");
+        $stmt = $connection->prepare("SELECT id,server_id,uuid,remark,status,expire_date,notif,last_online_at,last_online_state,last_online_text,last_online_checked_at FROM `orders_list` WHERE `userid`=? AND `status`=1 ORDER BY `id` DESC LIMIT ?, ?");
     }else{
-        $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid`=? AND `status`=1 AND `agent_bought` = 0 ORDER BY `id` DESC LIMIT ?, ?");
+        $stmt = $connection->prepare("SELECT id,server_id,uuid,remark,status,expire_date,notif,last_online_at,last_online_state,last_online_text,last_online_checked_at FROM `orders_list` WHERE `userid`=? AND `status`=1 AND `agent_bought` = 0 ORDER BY `id` DESC LIMIT ?, ?");
     }
-    $stmt->bind_param("iii", $from_id, $page_first_result, $results_per_page);
+    $stmt->bind_param("sii", $from_id, $page_first_result, $results_per_page);
     $stmt->execute();
     $orders = $stmt->get_result();
     $stmt->close();
@@ -12184,9 +12188,7 @@ if($data == 'mySubscriptions' || $data == "agentConfigsList" || preg_match('/^(c
 
     $ordersRows = [];
     while($cat = $orders->fetch_assoc()) $ordersRows[] = $cat;
-    if(function_exists('v2raystore_pro_refresh_last_online_for_orders')){
-        $ordersRows = v2raystore_pro_refresh_last_online_for_orders($ordersRows, 12);
-    }
+    $ordersRows = v2viewList($ordersRows);
 
     $keyboard = [];
     foreach($ordersRows as $cat){
@@ -17195,7 +17197,7 @@ function farid_extractSubIdFromInput($input){
     $input = trim((string)$input);
     if($input === '') return '';
 
-    if(preg_match('#/(?:sub|json|clash)/([^/?#\s]+)#i', $input, $m)){
+    if(preg_match('~/(?:sub|json|clash)/([^/?#\s]+)~i', $input, $m)){
         return trim($m[1]);
     }
 
@@ -17552,12 +17554,12 @@ function farid_findOrderIdBySearchText($input, $userId = 0, $onlyNonAgent = fals
     $subId = $parsed['sub_id'];
     $uuid = $parsed['uuid'];
 
-    $baseSql = "SELECT * FROM `orders_list` WHERE 1=1";
+    $baseSql = "SELECT id,server_id,uuid,remark,token,inbound_id FROM `orders_list` WHERE 1=1";
     $types = '';
     $vals = [];
     if(intval($userId) > 0){
         $baseSql .= " AND `userid` = ?";
-        $types .= 'i';
+        $types .= 's';
         $vals[] = intval($userId);
     }
     if($onlyNonAgent){
@@ -17577,7 +17579,7 @@ function farid_findOrderIdBySearchText($input, $userId = 0, $onlyNonAgent = fals
     }
 
     if($subId !== ''){
-        $sql = $baseSql . " AND `token` = ? ORDER BY `id` DESC LIMIT 1";
+        $sql = $baseSql . " AND BINARY `token` = ? ORDER BY `id` DESC LIMIT 1";
         $types2 = $types . 's';
         $vals2 = array_merge($vals, [$subId]);
         $stmt = $connection->prepare($sql);
@@ -17587,16 +17589,14 @@ function farid_findOrderIdBySearchText($input, $userId = 0, $onlyNonAgent = fals
         $stmt->close();
         if($row) return intval($row['id']);
 
-        $sql = $baseSql . " ORDER BY `id` DESC LIMIT 300";
+        $sql = $baseSql . " ORDER BY `id` DESC";
         $stmt = $connection->prepare($sql);
         if($types !== '') farid_bindParamsDynamic($stmt, $types, $vals);
         $stmt->execute();
         $res = $stmt->get_result();
         $stmt->close();
-        while($order = $res->fetch_assoc()){
-            $panelSub = v2raystore_findPanelSubId(intval($order['server_id']), $order['token'], $order['uuid'], intval($order['inbound_id']), $order['remark']);
-            if($panelSub !== '' && $panelSub === $subId) return intval($order['id']);
-        }
+        $matched=v2viewFindSub($res,$subId);
+        if($matched)return $matched[0];
     }
 
     $sql = $baseSql . " AND `remark` LIKE CONCAT('%', ?, '%') ORDER BY `id` DESC LIMIT 1";
@@ -17925,8 +17925,8 @@ function farid_subLinkMatchesInput($subLink, $input){
         // اگر لینک کامل فرستاد ولی فقط path یا query فرق جزئی داشت، حداقل host و توکن /sub/ یا /json/ را بررسی کن.
         $nToken = '';
         $hToken = '';
-        if(preg_match('#/(sub|json)/([^/?#\s]+)#i', $needle['raw'], $m)) $nToken = (string)$m[2];
-        if(preg_match('#/(sub|json)/([^/?#\s]+)#i', $subLink, $m)) $hToken = (string)$m[2];
+        if(preg_match('~/(sub|json)/([^/?#\s]+)~i', $needle['raw'], $m)) $nToken = (string)$m[2];
+        if(preg_match('~/(sub|json)/([^/?#\s]+)~i', $subLink, $m)) $hToken = (string)$m[2];
         return $needle['host'] !== '' && $hay['host'] !== '' && $needle['host'] === $hay['host'] && $nToken !== '' && $nToken === $hToken;
     }
     if($needle['host'] === '' || $hay['host'] === '') return false;
@@ -17943,12 +17943,8 @@ function farid_findSubOrderIdsByInput($input){
     $stmt->execute();
     $res = $stmt->get_result();
     $stmt->close();
-    while($order = $res->fetch_assoc()){
-        $subLink = function_exists('v2raystore_orderCurrentSubLink') ? v2raystore_orderCurrentSubLink($order) : '';
-        if($subLink !== '' && farid_subLinkMatchesInput($subLink, $input)){
-            $ids[] = intval($order['id']);
-        }
-    }
+    $ids=v2viewFindSub($res,$input,true);
+    if($ids===null)return ['ids'=>[],'orders_count'=>0,'timeout'=>true];
     $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
     return ['ids'=>$ids, 'orders_count'=>count($ids)];
 }
@@ -18993,7 +18989,7 @@ function farid_switchExtractSubIdFast($value){
         $sid = v2raystore_extractSubIdFromResponseValue($value);
         if($sid !== '') return $sid;
     }
-    if(preg_match('#/(?:sub|json)/([^/?#\s]+)#i', $value, $m)){
+    if(preg_match('~/(?:sub|json)/([^/?#\s]+)~i', $value, $m)){
         $sid = trim((string)$m[1]);
         return ($sid !== '' && preg_match('/^[A-Za-z0-9_-]{6,80}$/', $sid)) ? $sid : '';
     }
@@ -19006,7 +19002,7 @@ function farid_switchReplaceSubIdInLink($link, $subId){
     $subId = trim((string)$subId);
     if($link === '' || $subId === '') return $link;
     if(!preg_match('#^https?://#i', $link)) return $link;
-    return preg_replace_callback('#/(sub|json)/([^/?#\s]+)#i', function($m) use ($subId){
+    return preg_replace_callback('~/(sub|json)/([^/?#\s]+)~i', function($m) use ($subId){
         return '/' . $m[1] . '/' . rawurlencode($subId);
     }, $link, 1);
 }

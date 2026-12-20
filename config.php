@@ -7,6 +7,7 @@ include_once __DIR__ . '/settings/jdf.php';
 include_once __DIR__ . '/baseInfo.php';
 require_once __DIR__ . '/settings/adminNavigation.php';
 require_once __DIR__ . '/settings/trashRenew.php';
+require_once __DIR__ . '/settings/fastViews.php';
 require_once __DIR__ . '/settings/customerGroups.php';
 require_once __DIR__ . '/settings/receiptSimilarity.php';
 require_once __DIR__ . '/settings/configPower.php';
@@ -5514,7 +5515,7 @@ function v2raystore_smartRenewCandidateFromOrders($ordersRows){
     if(function_exists('v2raystore_botFeatureEnabled') && !v2raystore_botFeatureEnabled('smartRenewState', 'on')) return null;
     if(!is_array($ordersRows) || count($ordersRows) == 0) return null;
     $now = time();
-    $best = null; $bestScore = PHP_INT_MAX; $bestSummary = null;
+    $best = null; $bestScore = PHP_INT_MAX;
     foreach($ordersRows as $o){
         if(!is_array($o) || intval($o['status'] ?? 0) != 1) continue;
         $exp = intval($o['expire_date'] ?? 0);
@@ -5523,23 +5524,21 @@ function v2raystore_smartRenewCandidateFromOrders($ordersRows){
         elseif($exp > 0 && $exp <= $now + 3*86400) $score = 10 + max(0, $exp - $now);
         if($score < $bestScore){ $bestScore = $score; $best = $o; }
     }
-    // اگر از نظر زمان چیزی نزدیک اتمام نبود، برای فشار نیامدن فقط چند سرویس اول را از پنل چک می‌کنیم
-    // تا اتمام حجم هم بتواند پیشنهاد تمدید بدهد.
-    if(!$best && function_exists('v2raystore_getOrderRemainingSummary')){
-        $checked = 0;
+    // List rendering must not perform remote reads, even on a cold cache.
+    if(!$best){
         foreach($ordersRows as $o){
-            if(!is_array($o) || intval($o['status'] ?? 0) != 1) continue;
-            if($checked++ >= 6) break;
-            $sum = v2raystore_getOrderRemainingSummary($o);
-            if(is_array($sum) && isset($sum['remaining_gb']) && $sum['remaining_gb'] !== null && floatval($sum['remaining_gb']) <= 1){
-                $best = $o; $bestSummary = $sum; break;
+            if((int)($o['status']??0)!==1)continue;
+            if(isset($o['view_left']) ? $o['view_left']<=1073741824 : (int)($o['notif']??0)===-2){
+                $best=$o;break;
             }
         }
     }
-    if(!$best) return null;
-    $summary = $bestSummary ?: (function_exists('v2raystore_getOrderRemainingSummary') ? v2raystore_getOrderRemainingSummary($best) : null);
-    $daysText = $summary['remaining_days_text'] ?? v2raystore_formatRemainingDaysText($best['expire_date'] ?? 0);
-    $volText = isset($summary['remaining_gb_text']) ? ($summary['remaining_gb_text'] === 'نامحدود' ? 'نامحدود' : $summary['remaining_gb_text'] . ' گیگ') : 'نامشخص';
+    if(!$best)return null;
+    $daysText=v2raystore_formatRemainingDaysText($best['expire_date']??0);
+    $volText='نامشخص';
+    if(array_key_exists('view_left',$best)){
+        $volText=$best['view_left']===null?'نامحدود':v2raystore_formatGbNumberForUser($best['view_left']/1073741824).' گیگ';
+    }
     return ['order'=>$best, 'days_text'=>$daysText, 'volume_text'=>$volText];
 }
 function v2raystore_smartRenewHeaderText($candidate){
@@ -6265,7 +6264,7 @@ function v2raystore_sanaeiNewCsrfToken($curl, $baseUrl, $session){
         )
     ));
 
-    $response = curl_exec($csrfCurl);
+    $response = v2viewHttp($csrfCurl);
     curl_close($csrfCurl);
     $decoded = json_decode((string)$response, true);
     if(is_array($decoded) && !empty($decoded['success']) && isset($decoded['obj'])) return $cache[$key]=(string)$decoded['obj'];
@@ -6416,6 +6415,15 @@ function v2raystore_normalizePanelSettingsArray($settings){
 }
 
 function v2raystore_sanaeiRequestJson($server_info, $endpoint, $method = 'GET', $payload = null, $refreshSession = false){
+    if(!isset($GLOBALS['v2_view']) || strtoupper($method)!=='GET')
+        return v2viewRequestRaw($server_info,$endpoint,$method,$payload,$refreshSession);
+    $key=serialize([$server_info['id']??0,$server_info['panel_url']??'',$endpoint,$payload]);
+    $cache=&$GLOBALS['v2_view']['responses'];
+    if(array_key_exists($key,$cache))return $cache[$key];
+    return $cache[$key]=v2viewRequestRaw($server_info,$endpoint,$method,$payload,$refreshSession);
+}
+function v2viewRequestRaw($server_info,$endpoint,$method,$payload,$refreshSession){
+    if(isset($GLOBALS['v2_view']) && microtime(true)>=$GLOBALS['v2_view']['until'])return null;
     [$curl, $session] = v2raystore_panelLoginSession($server_info, $refreshSession);
     if(!$curl || !$session){
         if($curl) curl_close($curl);
@@ -6450,7 +6458,7 @@ function v2raystore_sanaeiRequestJson($server_info, $endpoint, $method = 'GET', 
     ));
     if($payload !== null) curl_setopt($curl, CURLOPT_POSTFIELDS, json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
     elseif($method === 'POST') curl_setopt($curl, CURLOPT_POSTFIELDS, '');
-    $response = curl_exec($curl);
+    $response = v2viewHttp($curl);
     $httpStatus=(int)curl_getinfo($curl,CURLINFO_HTTP_CODE);
     curl_close($curl);
     if($method!=='GET' && ($response===false || $httpStatus===0 || $httpStatus===408 || $httpStatus>=500))return null;
@@ -6458,7 +6466,7 @@ function v2raystore_sanaeiRequestJson($server_info, $endpoint, $method = 'GET', 
     // Retry reads only. A write timeout is ambiguous and must never double-credit a client.
     if(strtoupper($method) === 'GET' && !$refreshSession &&
        (!is_array($decoded) || empty($decoded['success']))){
-        return v2raystore_sanaeiRequestJson($server_info, $endpoint, $method, $payload, true);
+        return v2viewRequestRaw($server_info, $endpoint, $method, $payload, true);
     }
     return is_array($decoded) ? $decoded : null;
 }
@@ -9305,7 +9313,7 @@ function v2raystore_findPanelSubId($server_id, $token = '', $uuid = '', $inbound
                     'Cookie: ' . $session
                 )
             ));
-            $clientResponse = curl_exec($curl);
+            $clientResponse = v2viewHttp($curl);
             curl_close($curl);
             $clientDecoded = json_decode($clientResponse, true);
             $clientObj = $clientDecoded['obj']['client'] ?? ($clientDecoded['obj'] ?? null);
@@ -9441,6 +9449,10 @@ function v2raystore_getPanelClientSubData($server_id, $token = '', $uuid = '', $
     if(($server_info['type'] ?? '') === 'sanaei_new' && $email !== ''){
         $resp = v2raystore_sanaeiRequestJson($server_info, '/panel/api/clients/get/' . rawurlencode($email), 'GET');
         if(is_array($resp)) $responses[] = $resp;
+        if(isset($GLOBALS['v2_view']) && ($foundEmail??'')!=='' && ($resp['success']??false)===true && ($resp['obj']['client']['email']??null)===$email){
+            $subId=trim((string)($resp['obj']['client']['subId']??''));
+            if($subId!=='')return ['subId'=>$subId,'subLink'=>v2raystore_findFullSubLinkInData($resp,$subId)];
+        }
         // Some 3x-ui versions return richer client data from POST too.
         $resp = v2raystore_sanaeiRequestJson($server_info, '/panel/api/clients/get/' . rawurlencode($email), 'POST');
         if(is_array($resp)) $responses[] = $resp;
@@ -9520,7 +9532,7 @@ function v2raystore_panelLoginHeaders($curl, $loginUrl){
         )
     ));
 
-    $response = curl_exec($csrfCurl);
+    $response = v2viewHttp($csrfCurl);
     if($response !== false){
         $headerSize = curl_getinfo($csrfCurl, CURLINFO_HEADER_SIZE);
         $header = substr($response, 0, $headerSize);
@@ -9633,7 +9645,7 @@ function v2raystore_panelLoginSession($server_info, $forceRefresh = false){
             CURLOPT_SSL_VERIFYHOST => false,
             CURLOPT_SSL_VERIFYPEER => false,
         ));
-        $response = curl_exec($curl);
+        $response = v2viewHttp($curl);
         if($response === false){
             curl_close($curl);
             continue;
@@ -9916,7 +9928,7 @@ function v2raystore_getPanelSettingResponse($server_info, $session, $endpoint){
             CURLOPT_HTTPHEADER => $headers
         ));
         if($method === 'POST') curl_setopt($curl, CURLOPT_POSTFIELDS, '');
-        $response = curl_exec($curl);
+        $response = v2viewHttp($curl);
         curl_close($curl);
         $decoded = json_decode((string)$response, true);
         if(!is_array($decoded) || empty($decoded['success']) || !array_key_exists('obj', $decoded)) continue;
@@ -9968,16 +9980,9 @@ function v2raystore_getPanelSubscriptionUris($server_id){
 
     // Current 3x-ui exposes these values below /panel/api/setting/* (singular).
     // Keep the legacy routes as fallbacks for older Sanaei-compatible panels.
-    $settingsApiDefaultSettings = v2raystore_getPanelSettingResponse($server_info, $session, '/panel/api/setting/defaultSettings');
-    $settingsApiAll = v2raystore_getPanelSettingResponse($server_info, $session, '/panel/api/setting/all');
-    $settingsDefault = v2raystore_getPanelSettingResponse($server_info, $session, '/panel/setting/defaultSettings');
-    $settingsAll = v2raystore_getPanelSettingResponse($server_info, $session, '/panel/setting/all');
-    // Compatibility with short-lived forks that used the plural route.
-    $settingsApiDefault = v2raystore_getPanelSettingResponse($server_info, $session, '/panel/api/settings/default');
-    $settingsApiDefaultSettingsLegacy = v2raystore_getPanelSettingResponse($server_info, $session, '/panel/api/settings/defaultSettings');
-    $settingsApiAllLegacy = v2raystore_getPanelSettingResponse($server_info, $session, '/panel/api/settings/all');
-
-    foreach([$settingsApiDefaultSettings, $settingsApiAll, $settingsApiDefault, $settingsApiDefaultSettingsLegacy, $settingsApiAllLegacy, $settingsDefault, $settingsAll] as $settings){
+    foreach(['/panel/api/setting/defaultSettings','/panel/api/setting/all','/panel/api/settings/default',
+        '/panel/api/settings/defaultSettings','/panel/api/settings/all','/panel/setting/defaultSettings','/panel/setting/all'] as $path){
+        $settings=v2raystore_getPanelSettingResponse($server_info,$session,$path);
         if(!is_array($settings) || empty($settings)) continue;
         $hasSubInfo = v2raystore_arrayGetDeep($settings, ['subURI','subJsonURI','subPort','sub_port','subscriptionPort','subscription_port','subPath','sub_path','subDomain','subscriptionDomain','subscribePort']) !== null;
         if(!$hasSubInfo) continue;
@@ -10614,7 +10619,7 @@ if(defined('V2RAYSTORE_ORDER_WEBHOOK') && (int)($from_id ?? 0) > 0){
     v2raystore_lockOrderConversation($connection, $dbName, $from_id);
 }
 $stmt = $connection->prepare("SELECT * FROM `users` WHERE `userid`=?");
-$stmt->bind_param("i", $from_id);
+$stmt->bind_param("s", $from_id);
 $stmt->execute();
 $uinfo = $stmt->get_result();
 $userInfo = $uinfo->fetch_assoc();
@@ -11162,9 +11167,7 @@ function getRejectedAgentList(){
         while($row = $list->fetch_assoc()){
             $userId = $row['userid'];
             
-            $userDetail = bot('getChat',['chat_id'=>$userId])->result;
-            $fullName = $userDetail->first_name . " " . $userDetail->last_name;
-            
+            $fullName = trim((string)($row['name']??'')) ?: (string)$userId;
             $keys[] = [['text'=>"✅",'callback_data'=>"releaseRejectedAgent" . $userId],['text'=>$fullName,'callback_data'=>"v2raystore"],['text'=>$userId,'callback_data'=>"v2raystore"]];
         }
         $keys[] = [['text'=>$buttonValues['back_button'],'callback_data'=>"adminAgentsMenu"]];
@@ -11242,7 +11245,7 @@ function checkSpam(){
         $spamInfo = json_encode($spamInfo);
         
         $stmt = $connection->prepare("UPDATE `users` SET `spam_info` = ? WHERE `userid` = ?");
-        $stmt->bind_param("si", $spamInfo, $from_id);
+        $stmt->bind_param("ss", $spamInfo, $from_id);
         $stmt->execute();
         $stmt->close();
     }else return null;
@@ -11270,11 +11273,7 @@ function getAgentsList($offset = 0){
         while($row = $agentList->fetch_assoc()){
             $userId = $row['userid'];
             
-            $userDetail = bot('getChat',['chat_id'=>$userId])->result;
-            $userUserName = $userDetail->username;
-            $fullName = $userDetail->first_name . " " . $userDetail->last_name;
-            $joinedDate = jdate("Y-m-d H:i",$row['agent_date']);
-
+            $fullName = trim((string)($row['name']??'')) ?: (string)$userId;
             $keys[] = [
                 ['text'=>'👤 ' . (trim($fullName) ?: 'نماینده') . ' | ' . $userId, 'callback_data'=>'agentDetails' . $userId],
                 ['text'=>'⚙️ قیمت و تحویل', 'callback_data'=>'agentPercentDetails' . $userId]
@@ -12320,10 +12319,8 @@ function getUserInfoKeys($userId){
         $successPayments = function_exists('v2raystore_statsProductPayments') ? v2raystore_statsProductPayments(0, $userId) : 0;
         $totalBoughtPrice = number_format(function_exists('v2raystore_statsProductIncome') ? v2raystore_statsProductIncome(0, $userId) : 0) . " تومان";
         
-        $userDetail = bot('getChat',['chat_id'=>$userId])->result;
-        $userUserName = $userDetail->username ?? '';
-        $fullName = trim(($userDetail->first_name ?? '') . " " . ($userDetail->last_name ?? ''));
-        
+        $userUserName = v2raystore_cleanTelegramUsernameValue($userInfos['username']??'');
+        $fullName = trim((string)($userInfos['name']??''));
         return json_encode(['inline_keyboard'=>[
             [
                 ['text'=>$userUserName ?: " ",'url'=>($userUserName ? "t.me/$userUserName" : "tg://user?id=$userId")],
@@ -12725,6 +12722,9 @@ function v2raystore_sanaeiNewDetailSnapshot($serverConfig, $order){
 }
 
 function getUserOrderDetailKeys($id, $offset = 0){
+    return v2viewScope(fn()=>v2renderAdminOrderDetails($id,$offset));
+}
+function v2renderAdminOrderDetails($id, $offset = 0){
     global $connection, $botState, $mainValues, $buttonValues, $botUrl, $from_id, $admin, $userInfo;
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id`=?");
     $stmt->bind_param("i", $id);
@@ -12737,7 +12737,7 @@ function getUserOrderDetailKeys($id, $offset = 0){
         return null;
     }else {
         $order = $order->fetch_assoc();
-        $syncInfo = v2raystore_syncOrderExpiryFromPanel($order, true);
+        $syncInfo = v2viewSync($order);
         if(!empty($syncInfo['trash']))return v2trashDetails($order,$syncInfo,true);
         if(v2raystore_cleanupOrderIfMissingOnPanel($order, $syncInfo, false)){
             return null;
@@ -12746,7 +12746,7 @@ function getUserOrderDetailKeys($id, $offset = 0){
             $order['expire_date'] = intval($syncInfo['expire_date']);
         }
         $userId = $order['userid'];
-        $firstName = bot('getChat',['chat_id'=>$userId])->result->first_name ?? " ";
+        $firstName = trim((string)(v2raystore_getUserRowById($userId)['name']??'')) ?: (string)$userId;
         $fid = $order['fileid']; 
     	$stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `id`=? AND `active`=1"); 
         $stmt->bind_param("i", $fid);
@@ -12804,7 +12804,7 @@ function getUserOrderDetailKeys($id, $offset = 0){
             
             $leftgb = round( ($total - $usedTraffic) / 1073741824, 2) . " GB";
         }elseif($serverType === "sanaei_new"){
-            $detailSnapshot = v2raystore_sanaeiNewDetailSnapshot($serverConfig, $order);
+            $detailSnapshot = $syncInfo['snapshot']??null;
             $found = is_array($detailSnapshot);
             $enable = $found ? $detailSnapshot['enabled'] : null;
             $leftgb = $found ? $detailSnapshot['leftgb'] : '⚠️ دریافت نشد';
@@ -13044,7 +13044,7 @@ function getUserOrderDetailKeys($id, $offset = 0){
         $server_info = $stmt->get_result()->fetch_assoc();
         $stmt->close();
         
-        $customerSubLink = v2raystore_makeCustomerSubLink($server_id, $token, $uuid, $inbound_id, $remark);
+        $customerSubLink = !empty($linkOptions['sub']) ? v2raystore_makeCustomerSubLink($server_id, $token, $uuid, $inbound_id, $remark) : '';
         $linkOptions = $linkOptions ?? (function_exists('v2raystore_getAgentDeliveryLinkOptionsForOrder') ? v2raystore_getAgentDeliveryLinkOptionsForOrder($order) : v2raystore_normalizeDeliveryLinkOptions(null));
         $subLink = ($linkOptions['sub'] && $customerSubLink != "") ? "<code>" . $customerSubLink . "</code>" : "";
 
@@ -13075,6 +13075,9 @@ function getUserOrderDetailKeys($id, $offset = 0){
     }
 }
 function getOrderDetailKeys($from_id, $id, $offset = 0){
+    return v2viewScope(fn()=>v2renderCustomerOrderDetails($from_id,$id,$offset));
+}
+function v2renderCustomerOrderDetails($from_id, $id, $offset = 0){
     global $connection, $botState, $mainValues, $buttonValues, $botUrl;
     $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `userid`=? AND `id`=?");
     $stmt->bind_param("ii", $from_id, $id);
@@ -13086,7 +13089,7 @@ function getOrderDetailKeys($from_id, $id, $offset = 0){
         return null;
     }else {
         $order = $order->fetch_assoc();
-        $syncInfo = v2raystore_syncOrderExpiryFromPanel($order, true);
+        $syncInfo = v2viewSync($order);
         if(!empty($syncInfo['trash']))return v2trashDetails($order,$syncInfo,false);
         if(v2raystore_cleanupOrderIfMissingOnPanel($order, $syncInfo, false)){
             return null;
@@ -13155,7 +13158,7 @@ function getOrderDetailKeys($from_id, $id, $offset = 0){
                 $leftgb = round( ($total - $usedTraffic) / 1073741824, 2) . " GB";
             } else $leftgb = "⚠️";
         }elseif($serverType === "sanaei_new"){
-            $detailSnapshot = v2raystore_sanaeiNewDetailSnapshot($serverConfig, $order);
+            $detailSnapshot = $syncInfo['snapshot']??null;
             $found = is_array($detailSnapshot);
             $enable = $found ? $detailSnapshot['enabled'] : null;
             $leftgb = $found ? $detailSnapshot['leftgb'] : '⚠️ دریافت نشد';
@@ -13430,13 +13433,15 @@ function getOrderDetailKeys($from_id, $id, $offset = 0){
         $server_info = $stmt->get_result()->fetch_assoc();
         $stmt->close();
         
-        $customerSubLink = v2raystore_makeCustomerSubLink($server_id, $token, $uuid, $inbound_id, $remark);
+        $customerSubLink = !empty($linkOptions['sub']) ? v2raystore_makeCustomerSubLink($server_id, $token, $uuid, $inbound_id, $remark) : '';
         $linkOptions = $linkOptions ?? (function_exists('v2raystore_getAgentDeliveryLinkOptionsForOrder') ? v2raystore_getAgentDeliveryLinkOptionsForOrder($order) : v2raystore_normalizeDeliveryLinkOptions(null));
         $subLink = ($linkOptions['sub'] && $customerSubLink != "") ? "<code>" . $customerSubLink . "</code>" : "";
 
         $msg = v2raystore_buildConfigDetailsMessage($enable, $remark, $configLinks, $subLink, $configNote);
         if(function_exists('v2raystore_pro_last_online_line_for_order')){
-            $lastOnlineLine = v2raystore_pro_last_online_line_for_order($order);
+            $hint=v2viewList([$order])[0];
+            $label=v2raystore_pro_cached_last_online_label_for_order($hint);
+            $lastOnlineLine=$label!==''?"\nآخرین اتصال: ".v2raystore_h($label):'';
             if(trim($lastOnlineLine) !== '') $msg .= $lastOnlineLine;
         }
         
@@ -17576,6 +17581,13 @@ function changeMarzbanState($server_id,$remark){
     return (object) ['success'=>true];
 }
 function getJson($server_id){
+    if(!isset($GLOBALS['v2_view']))return v2fetchInbounds($server_id);
+    $cache=&$GLOBALS['v2_view']['inbounds'];
+    if(is_array($cache) && array_key_exists($server_id,$cache))return $cache[$server_id];
+    if(microtime(true)>=$GLOBALS['v2_view']['until'])return null;
+    return $cache[$server_id]=v2fetchInbounds($server_id);
+}
+function v2fetchInbounds($server_id){
     global $connection;
     $stmt = $connection->prepare("SELECT * FROM server_config WHERE id=?");
     $stmt->bind_param("i", $server_id);
@@ -17612,7 +17624,7 @@ function getJson($server_id){
     curl_setopt($curl, CURLOPT_POSTFIELDS, http_build_query($postFields));
     curl_setopt($curl, CURLOPT_HTTPHEADER, v2raystore_panelLoginHeaders($curl, $loginUrl));
     curl_setopt($curl, CURLOPT_HEADER, 1);
-    $response = curl_exec($curl);
+    $response = v2viewHttp($curl);
     
     $header_size = curl_getinfo($curl, CURLINFO_HEADER_SIZE);
     $header = substr($response, 0, $header_size);
@@ -17652,7 +17664,7 @@ function getJson($server_id){
         CURLOPT_SSL_VERIFYPEER => false,
     ));
     
-    $response = curl_exec($curl);
+    $response = v2viewHttp($curl);
     curl_close($curl);
     $decoded = json_decode($response);
     return v2raystore_normalizeSanaeiNewResponse($decoded, $serverType);
@@ -23105,6 +23117,7 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
     try{
         if(v2raystore_schemaPatchDone('EXPIRY_DUAL_V1')){
             eqSql("DELETE FROM trash_watch WHERE oid=?",$orderId);
+            if(v2raystore_schemaPatchDone('VIEW_HINTS_V1'))eqSql('DELETE FROM v2_view_hints WHERE oid=?',$orderId);
             eqSql("UPDATE orders_list SET notif_kind='',notif_msg_id=0 WHERE id=?",$orderId);
         }
     }catch(Throwable $e){error_log('Renewal notification reset #'.$orderId.': '.$e->getCode());}
