@@ -1,0 +1,63 @@
+<?php
+// Only the approved renewal path calls the mutation endpoint.
+function v2trashRead($server,$order,$mail=null){
+    if(($server['type']??'')!=='sanaei_new')return null;
+    $key=trim((string)($order['uuid']??''));
+    $remark=trim((string)($order['remark']??''));
+    if($key===''||$key==='0')return null;
+    if($mail===null){
+        $saved=json_decode(v2raystore_getSettingValue(v2id_key($order['server_id'],$key,$remark),'{}'),true);
+        $mail=$saved['email']??$remark;
+        // The panel email may have changed since the last customer lookup.
+        if(!empty($order['id']) && v2raystore_schemaPatchDone('EXPIRY_DUAL_V1')){
+            $watch=eqSql("SELECT mail,fingerprint FROM trash_watch WHERE oid=? AND phase IN ('checking','archived')",$order['id'])->fetch_assoc();
+            if($watch && eqFingerprint($order,$server)===$watch['fingerprint'])$mail=$watch['mail'];
+        }
+    }
+    if(!is_string($mail)||$mail==='')return null;
+    $r=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/trash/usage','POST',['email'=>$mail,'credential'=>$key]);
+    if(($r['success']??false)!==true || !is_array($r['obj']??null))return null;
+    $v=$r['obj'];
+    if(($v['absent']??false)===true)return false;
+    if(($v['email']??null)!==$mail || ($v['enable']??null)!==false)return null;
+    foreach(['trashId','until','totalBytes','up','down','expiryTime'] as $k)if(!is_int($v[$k]??null))return null;
+    if($v['trashId']<=0 || min($v['totalBytes'],$v['up'],$v['down'])<0)return null;
+    return $v;
+}
+function v2trashSummary($v){
+    $expiry=v2raystore_panelExpiryToSeconds($v['expiryTime']);
+    $gb=$v['totalBytes']===0?null:round(max(0,$v['totalBytes']-$v['up']-$v['down'])/1073741824,2);
+    return ['checked'=>true,'found'=>true,'source'=>'trash','trash'=>$v,'enabled'=>false,
+        'expire_date'=>$expiry,'remaining_days'=>v2raystore_formatRemainingDaysNumber($expiry),
+        'remaining_days_text'=>v2raystore_formatRemainingDaysText($expiry),
+        'remaining_gb'=>$gb,'remaining_gb_text'=>$gb===null?'نامحدود':v2raystore_formatGbNumberForUser($gb)];
+}
+function v2trashDetails($order,$info,$adminView){
+    global $botState,$buttonValues;
+    $v=$info['trash'];
+    $fmt=static fn($n)=>v2raystore_formatGbNumberForUser(round($n/1073741824,3)).' GB';
+    $used=$v['up']+$v['down'];
+    $total=$v['totalBytes'];
+    $date=static fn($ms)=>jdate('Y/m/d H:i',intdiv($ms,1000),'','Asia/Tehran');
+    $msg="🗑 <b>سطل زباله · غیرفعال</b>\n".htmlspecialchars($v['email'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8')
+        ."\n📦 حجم کل: ".($total?$fmt($total):'نامحدود')
+        ."\n📊 مصرف: ".$fmt($used)."\n🔋 باقی‌مانده: ".($total?$fmt(max(0,$total-$used)):'نامحدود')
+        ."\n📅 انقضا: ".($v['expiryTime']>0?$date($v['expiryTime']):($v['expiryTime']<0?'از اولین اتصال':'نامحدود'))
+        ."\n⏳ مهلت بازیابی: ".$date($v['until'])."\nبا تأیید تمدید، همین سرویس بازیابی می‌شود.";
+    $keys=[];
+    if(($botState['renewAccountState']??'off')==='on')$keys[]=[['text'=>'♻️ بازیابی و تمدید','callback_data'=>'renewAccount'.(int)$order['id']]];
+    $keys[]=[['text'=>$buttonValues['back_button']??'بازگشت','callback_data'=>$adminView?'adminConfigsMenu':(!empty($order['agent_bought'])?'agentConfigsList':'mySubscriptions')]];
+    return ['msg'=>$msg,'keyboard'=>v2raystore_inlineKeyboardJson($keys)];
+}
+function v2trashApply($server,$order,$sync,$volume,$expiry,$reset){
+    $v=$sync['trash'];
+    $added=(int)floor($volume*1073741824);
+    if($added<0 || $expiry<0)return (object)['success'=>false,'msg'=>'پلن نامعتبر'];
+    $total=$reset?$added:$v['totalBytes']+$added;
+    $req=['email'=>$v['email'],'credential'=>trim((string)$order['uuid']),'trashId'=>$v['trashId'],
+          'totalBytes'=>$total,'expiryTime'=>$expiry*1000,'resetUsage'=>$reset,'inboundIds'=>$sync['desired_ids']];
+    $r=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/trash/renew','POST',$req);
+    if(($r['success']??null)===false)return (object)$r;
+    if(($r['success']??null)!==true || ($r['obj']['restored']??null)!==true)return null;
+    return (object)$r;
+}

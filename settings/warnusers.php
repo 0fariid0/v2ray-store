@@ -11,7 +11,7 @@ $time = time();
 
 if(file_exists("warnOffset.txt")) $warnOffset = intval(file_get_contents("warnOffset.txt"));
 else $warnOffset = 0;
-$limit = 50;
+$limit = 100;
 
 function v2raystore_warn_array_value($obj, $key, $default = null){
     if(function_exists('v2raystore_arrayValue')) return v2raystore_arrayValue($obj, $key, $default);
@@ -113,15 +113,15 @@ function v2raystore_warn_order_state($order){
         static $indexes=[];
         if(!array_key_exists($server_id,$indexes))$indexes[$server_id]=eqIndex($serverConfig);
         $v=$indexes[$server_id][$uuid]??null;
-        if(!$v || !isset($v['used']) || !is_bool($v['enabled']))return $state;
+        if($v && !isset($v['used']))$v=eqRead($order,$serverConfig,$v['mail']);
+        if(!$v || !isset($v['used']))return $state;
         $state['found']=$state['logged_in']=true;
         $state['total']=$v['quota'];
         $state['total_left']=$v['quota']>0?$v['quota']-$v['used']:PHP_INT_MAX;
         $state['expiry_time']=$v['expiry'];
-        $state['enable']=$v['enabled'];
+        $state['enable']=$v['enabled']??true;
         if($v['expiry']>0 && $v['expiry']!=(int)$order['expire_date']){
-            eqSql('UPDATE orders_list SET expire_date=?,notif=0 WHERE id=? AND expire_date=? AND BINARY uuid=?',
-                $v['expiry'],$order['id'],$order['expire_date'],$uuid);
+            $state['sync_expiry']=$v['expiry'];
         }
         return $state;
     }
@@ -253,18 +253,6 @@ function v2raystore_warn_test_auto_delete_enabled(){
     return v2raystore_warn_setting_value('TEST_ACCOUNT_AUTO_DELETE', 'off') === 'on';
 }
 
-function v2raystore_warn_ensure_notification_columns(){
-    global $connection;
-    $columns = [
-        'notif_msg_id' => "ALTER TABLE `orders_list` ADD `notif_msg_id` int(20) NOT NULL DEFAULT 0 AFTER `notif`",
-        'notif_kind' => "ALTER TABLE `orders_list` ADD `notif_kind` varchar(40) NOT NULL DEFAULT '' AFTER `notif_msg_id`"
-    ];
-    foreach($columns as $column => $alter){
-        $exists = @($connection->query("SHOW COLUMNS FROM `orders_list` LIKE '$column'"));
-        if(!$exists || $exists->num_rows == 0) @($connection->query($alter));
-    }
-}
-
 function v2raystore_warn_h($value){
     if(function_exists('v2raystore_h')) return v2raystore_h($value);
     return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
@@ -332,11 +320,12 @@ function v2raystore_warn_send_or_replace($order, $kind, $msg, $notifValue, $keyb
         v2raystore_warn_update_notification_state($orderId, $notifValue, $kind, $oldMsgId);
         return $oldMsgId;
     }
-    v2raystore_warn_delete_previous_message($order);
     $res = sendMessage($msg, $keyboard, 'HTML', intval($order['userid'] ?? 0));
     $newMsgId = 0;
     if(is_object($res) && isset($res->ok) && $res->ok && isset($res->result->message_id)) $newMsgId = intval($res->result->message_id);
+    if(!$newMsgId)return 0;
     v2raystore_warn_update_notification_state($orderId, $notifValue, $kind, $newMsgId);
+    if($oldMsgId && $oldMsgId!==$newMsgId)v2raystore_warn_delete_previous_message($order);
     return $newMsgId;
 }
 
@@ -395,7 +384,7 @@ function v2raystore_warn_delete_config_from_panel($order, $state){
     return deleteInbound($server_id, $uuid, 1);
 }
 
-v2raystore_warn_ensure_notification_columns();
+eqInit();
 
 function v2raystore_warn_remove_orphan_if_checked($order, $state, $notify = true){
     if(!is_array($order) || !is_array($state)) return false;
@@ -412,7 +401,7 @@ function v2raystore_warn_remove_orphan_if_checked($order, $state, $notify = true
     return true;
 }
 
-$stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `status`=1 AND (`notif` IN (0, -1, -2) OR COALESCE(`notif_kind`, '') != '') ORDER BY `id` ASC LIMIT ? OFFSET ?");
+$stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `status`=1 ORDER BY `id` ASC LIMIT ? OFFSET ?");
 $stmt->bind_param("ii", $limit, $warnOffset);
 $stmt->execute();
 $orders = $stmt->get_result();
@@ -421,67 +410,88 @@ $stmt->close();
 if($orders){
     if($orders->num_rows>0){
         while ($order = $orders->fetch_assoc()){
-            $from_id = intval($order['userid']);
-            $notif = intval($order['notif']);
-            $orderId = intval($order['id']);
-            $storedKind = trim((string)($order['notif_kind'] ?? ''));
-            if($storedKind === '' && $notif == -1) $storedKind = 'legacy_warning';
+            // Fetch the panel snapshot before taking the renewal mutex.
+            try{$state=v2raystore_warn_order_state($order);}
+            catch(Throwable $e){continue;}
+            if(empty($state['found']) && empty($state['logged_in']))continue;
+            $guard='rotate_order_'.(int)$order['id'];
+            if(!eqSql('SELECT GET_LOCK(?,0)',$guard)->fetch_row()[0])continue;
+            try{
+                $fresh=v2safeOrder($order['id']);
+                if(!$fresh || $fresh['status']!=1 || $fresh['uuid']!==$order['uuid'] || $fresh['expire_date']!=$order['expire_date'])continue;
+                if(($state['server_type']??'')==='sanaei_new' &&
+                    (str_starts_with($fresh['notif_kind']??'','trash_') || ($fresh['notif_kind']??'')!==($order['notif_kind']??''))){
+                    $pending=eqSql("SELECT phase FROM trash_watch WHERE oid=? AND phase IN ('checking','archived')",$fresh['id'])->fetch_assoc();
+                    if($pending)continue;
+                }
+                $order=$fresh;
+                if(isset($state['sync_expiry'])){
+                    eqSql('UPDATE orders_list SET expire_date=? WHERE id=? AND expire_date=? AND BINARY uuid=?',
+                        $state['sync_expiry'],$order['id'],$order['expire_date'],$order['uuid']);
+                }
+                $from_id = intval($order['userid']);
+                $notif = intval($order['notif']);
+                $orderId = intval($order['id']);
+                $storedKind = trim((string)($order['notif_kind'] ?? ''));
+                if($storedKind === '' && $notif == -1) $storedKind = 'legacy_warning';
 
-            $state = v2raystore_warn_order_state($order);
-            if(empty($state['found'])){
-                v2raystore_warn_remove_orphan_if_checked($order, $state, true);
-                continue;
-            }
+                if(empty($state['found'])){
+                    v2raystore_warn_remove_orphan_if_checked($order, $state, true);
+                    continue;
+                }
 
-            $expiryTime = intval($state['expiry_time'] ?? 0);
-            $total = intval($state['total'] ?? 0);
-            $totalLeft = intval($state['total_left'] ?? 0);
-            $enable = !empty($state['enable']);
-            $leftgb = ($total > 0) ? round($totalLeft / 1073741824, 2) : 999999;
+                $expiryTime = intval($state['expiry_time'] ?? 0);
+                $total = intval($state['total'] ?? 0);
+                $totalLeft = intval($state['total_left'] ?? 0);
+                $enable = !empty($state['enable']);
+                $leftgb = ($total > 0) ? round($totalLeft / 1073741824, 2) : 999999;
 
-            $finishKind = '';
-            if($total > 0 && $totalLeft <= 0) $finishKind = 'finished_volume';
-            elseif($expiryTime > 0 && $expiryTime <= time()) $finishKind = 'finished_time';
+                $finishKind = '';
+                if($total > 0 && $totalLeft <= 0) $finishKind = 'finished_volume';
+                elseif($expiryTime > 0 && $expiryTime <= time()) $finishKind = 'finished_time';
 
-            if($finishKind !== ''){
-                if($storedKind !== $finishKind){
+                if($finishKind !== ''){
+                    // A healthy trash queue owns this message. If the panel rejects
+                    // the transfer, keep the ordinary expiry warning as a fallback.
+                    if(($state['server_type']??'')==='sanaei_new' && tqOwnsWarning($orderId))continue;
+                    if(str_starts_with($storedKind,'finished_') && (int)$order['notif_msg_id']>0)continue;
                     $msg = v2raystore_warn_build_finished_message($order, $finishKind);
-                    v2raystore_warn_send_or_replace($order, $finishKind, $msg, -2);
-                }else{
-                    v2raystore_warn_update_notification_state($orderId, -2, $finishKind, intval($order['notif_msg_id'] ?? 0));
+                    v2raystore_warn_send_or_replace($order, $finishKind, $msg, -2, v2raystore_warn_action_keyboard($order));
+
+                    // Only the expiry worker may delete exhausted orders.
+                    continue;
                 }
 
-                // Only the expiry worker may delete exhausted orders.
-                continue;
-            }
+                $lowKind = '';
+                if($expiryTime > 0 && $expiryTime < time() + 86400) $lowKind = 'low_time';
+                elseif($total > 0 && $totalLeft > 0 && $totalLeft <= 1073741824) $lowKind = 'low_volume_action_v2';
 
-            $lowKind = '';
-            if($expiryTime > 0 && $expiryTime < time() + 86400) $lowKind = 'low_time';
-            elseif($total > 0 && $totalLeft > 0 && $totalLeft <= 1073741824) $lowKind = 'low_volume_action_v2';
-
-            if($lowKind !== ''){
-                if($storedKind !== $lowKind){
-                    $msg = v2raystore_warn_build_low_message($order, $lowKind, $totalLeft, $expiryTime);
-                    $keyboard = (strpos($lowKind, 'low_volume') === 0) ? v2raystore_warn_action_keyboard($order) : null;
-                    v2raystore_warn_send_or_replace($order, $lowKind, $msg, -1, $keyboard);
-                }else{
-                    v2raystore_warn_update_notification_state($orderId, -1, $lowKind, intval($order['notif_msg_id'] ?? 0));
+                if($lowKind !== ''){
+                    if($storedKind !== $lowKind || empty($order['notif_msg_id'])){
+                        $msg = v2raystore_warn_build_low_message($order, $lowKind, $totalLeft, $expiryTime);
+                        $keyboard = (strpos($lowKind, 'low_volume') === 0) ? v2raystore_warn_action_keyboard($order) : null;
+                        v2raystore_warn_send_or_replace($order, $lowKind, $msg, -1, $keyboard);
+                    }else{
+                        v2raystore_warn_update_notification_state($orderId, -1, $lowKind, intval($order['notif_msg_id'] ?? 0));
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            if(!$enable){
-                $newTime = $time + 86400 * 2;
-                v2raystore_warn_update_notification_state($orderId, $newTime, 'disabled_wait', intval($order['notif_msg_id'] ?? 0));
-                continue;
-            }
+                if(!$enable){
+                    $newTime = $time + 86400 * 2;
+                    v2raystore_warn_update_notification_state($orderId, $newTime, 'disabled_wait', intval($order['notif_msg_id'] ?? 0));
+                    continue;
+                }
 
-            // اگر اکانت تمدید/شارژ شد و دیگر در وضعیت هشدار یا پایان نیست، پیام قبلی پاک و وضعیت اعلان آزاد می‌شود.
-            if($notif != 0 || $storedKind !== ''){
-                v2raystore_warn_clear_notification($order, true);
-            }
+                // اگر اکانت تمدید/شارژ شد و دیگر در وضعیت هشدار یا پایان نیست، پیام قبلی پاک و وضعیت اعلان آزاد می‌شود.
+                if($notif != 0 || $storedKind !== ''){
+                    v2raystore_warn_clear_notification($order, true);
+                }
+            }catch(Throwable $e){
+                error_log('Warning worker #'.$order['id'].': '.$e->getCode().' line '.$e->getLine());
+            }finally{eqSql('SELECT RELEASE_LOCK(?)',$guard);}
         }
-        file_put_contents("warnOffset.txt", $warnOffset + $limit);
+        file_put_contents("warnOffset.txt", $orders->num_rows<$limit?0:$warnOffset+$limit);
     }else{
         if(file_exists('warnOffset.txt')) unlink('warnOffset.txt');
     }
@@ -499,7 +509,6 @@ $stmt->close();
 if($orphanOrders){
     if($orphanOrders->num_rows > 0){
         while($order = $orphanOrders->fetch_assoc()){
-            $state = v2raystore_warn_order_state($order);
             if(empty($state['found'])) v2raystore_warn_remove_orphan_if_checked($order, $state, true);
         }
         file_put_contents("orphanOffset.txt", $orphanOffset + $limit);
