@@ -111,7 +111,11 @@ function v2raystore_warn_order_state($order){
     if($serverType==='sanaei_new'){
         // One central snapshot per panel, not multiple inbound downloads per order.
         static $indexes=[];
-        if(!array_key_exists($server_id,$indexes))$indexes[$server_id]=eqIndex($serverConfig);
+        if(!array_key_exists($server_id,$indexes)){
+            $indexes[$server_id]=eqIndex($serverConfig);
+            try{v2viewWrite($serverConfig,$indexes[$server_id]);}
+            catch(Throwable $e){error_log('List hints unavailable: '.$e->getCode());}
+        }
         $v=$indexes[$server_id][$uuid]??null;
         if($v && !isset($v['used']))$v=eqRead($order,$serverConfig,$v['mail']);
         if(!$v || !isset($v['used']))return $state;

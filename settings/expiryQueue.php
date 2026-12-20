@@ -172,6 +172,7 @@ function eqValues($d){
     if($quota===null||$expiry===null||$quota<0||$used<0||!is_int($used))return null;
     return ['quota'=>$quota,'used'=>$used,'expiry'=>v2raystore_panelExpiryToSeconds($expiry),
         'mail'=>$c['email'],'created'=>v2raystore_panelExpiryToSeconds(eqNumber($c['createdAt']??null)),
+        'seen'=>v2raystore_panelExpiryToSeconds($d['traffic']['lastOnline']??$d['lastOnline']??0),
         'hasTraffic'=>isset($d['traffic']['up'],$d['traffic']['down']),'enabled'=>$c['enable']??null];
 }
 function eqIndex($server){
