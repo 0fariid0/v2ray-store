@@ -6,6 +6,7 @@ include_once __DIR__ . "/settings/values.php";
 include_once __DIR__ . '/settings/jdf.php';
 include_once __DIR__ . '/baseInfo.php';
 require_once __DIR__ . '/settings/adminNavigation.php';
+require_once __DIR__ . '/settings/trashRenew.php';
 require_once __DIR__ . '/settings/customerGroups.php';
 require_once __DIR__ . '/settings/receiptSimilarity.php';
 require_once __DIR__ . '/settings/configPower.php';
@@ -2623,6 +2624,10 @@ function v2raystore_prepareRenewPlanInboundSync($serverId, $plan, $order, $serve
     $uuid = trim((string)($order['uuid'] ?? ''));
     $oldInbound = intval($order['inbound_id'] ?? 0);
     $identity=v2id_resolve($serverId,$uuid,$email,$liveRows,$serverInfo);
+    if(!$identity && ($archived=v2trashRead($serverInfo,$order))){
+        return ['ok'=>true,'applicable'=>true,'changed'=>true,'trash'=>$archived,
+            'desired_ids'=>$desiredIds,'primary_inbound_id'=>$desiredIds[0]];
+    }
     $email=$identity['email']??'';
     if($email === ''){
         return ['ok'=>false, 'applicable'=>true, 'message'=>'شناسه Client برای Sync Inbound پیدا نشد.'];
@@ -9174,6 +9179,7 @@ function v2raystore_syncOrderExpiryFromPanel($order, $updateDb = true){
         }
         $rows = v2raystore_panelListFromGetJson($json);
         $identity=$serverType==='sanaei_new'?v2id_resolve($serverId,$uuid,$remark,$rows,$serverInfo):null;
+        if($serverType==='sanaei_new'&&!$identity && ($archived=v2trashRead($serverInfo,$order)))return v2trashSummary($archived);
         if($serverType==='sanaei_new'&&!$identity)return ['checked'=>false,'found'=>false,'source'=>'identity_unavailable'];
         if($identity)$remark=$identity['email'];
         foreach($rows as $row){
@@ -12732,6 +12738,7 @@ function getUserOrderDetailKeys($id, $offset = 0){
     }else {
         $order = $order->fetch_assoc();
         $syncInfo = v2raystore_syncOrderExpiryFromPanel($order, true);
+        if(!empty($syncInfo['trash']))return v2trashDetails($order,$syncInfo,true);
         if(v2raystore_cleanupOrderIfMissingOnPanel($order, $syncInfo, false)){
             return null;
         }
@@ -13080,6 +13087,7 @@ function getOrderDetailKeys($from_id, $id, $offset = 0){
     }else {
         $order = $order->fetch_assoc();
         $syncInfo = v2raystore_syncOrderExpiryFromPanel($order, true);
+        if(!empty($syncInfo['trash']))return v2trashDetails($order,$syncInfo,false);
         if(v2raystore_cleanupOrderIfMissingOnPanel($order, $syncInfo, false)){
             return null;
         }
@@ -20416,7 +20424,10 @@ function v2raystore_getOrderRemainingSummary($order){
         // نباید چنین مقداری به اشتباه «نامحدود» تفسیر شود.
         if($serverType === 'sanaei_new' && function_exists('v2raystore_sanaeiRequestJson')){
             $email=v2raystore_sanaeiNewFindClientEmail($serverId,$uuid,$inboundId,$remark);
-            if($email==='')return null;
+            if($email===''){
+                $archived=v2trashRead($serverConfig,$order);
+                return $archived?v2trashSummary($archived):null;
+            }
             $remark=$email;
             if($email !== ''){
                 $clientResp = v2id_readClient($serverConfig, $email);
@@ -22659,8 +22670,13 @@ function v2raystore_renewSnapshotFromOrder($order){
         }
     }
 
+    if(!empty($live['trash'])){
+        $totalBytes=$live['trash']['totalBytes'];
+        $volumeSource='panel';
+    }
     $volumeGb = $totalBytes / 1073741824;
     return [
+        'trash_id' => $live['trash']['trashId']??null,
         'snapshot_version' => ($volumeSource === 'panel' ? 2 : 1),
         'order_id' => intval($order['id'] ?? 0),
         'fileid' => $fileid,
@@ -22800,6 +22816,7 @@ function v2raystore_cancelApprovedRenewPay($pay, $reason){
     if(!is_array($snapshot) || intval($snapshot['order_id'] ?? 0) <= 0){
         return ['ok'=>false, 'message'=>'نسخه قبل از تمدید برای این پرداخت ذخیره نشده است؛ برگشت امن ممکن نیست.'];
     }
+    if(!empty($snapshot['trash_id']))return ['ok'=>false,'message'=>'لغو تمدید بازیابی‌شده به بررسی دستی نیاز دارد.'];
     $orderId = intval($snapshot['order_id']);
 
     $serviceGuard=v2safeLock($orderId);
@@ -22964,6 +22981,13 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
         return $fail('حجم واقعی سرویس از پنل خوانده نشد؛ برای جلوگیری از برگشت اشتباه، تمدید انجام نشد. دوباره تلاش کنید.');
     }
 
+    if(($renewSnapshot['trash_id']??null)!==($renewInboundSync['trash']['trashId']??null)){
+        v2raystore_rollbackRenewPlanInboundSync($renewInboundSync);
+        return $fail('وضعیت سطل زباله تغییر کرده؛ سفارش را دوباره بررسی کنید.');
+    }
+    if(!empty($renewInboundSync['trash'])){
+        $currentExpire=v2raystore_panelExpiryToSeconds($renewInboundSync['trash']['expiryTime']);
+    }
     $renewSettings = v2raystore_getRenewSettings();
     $resetMode = ($renewSettings['mode'] === 'reset');
     $appliedDays = $days;
@@ -23001,7 +23025,10 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
     }
 
     v2raystore_walletApprovalMutating($hashId);
-    if($serverType == 'marzban'){
+    if(!empty($renewInboundSync['trash'])){
+        if($days===0)$newExpire=$resetMode?0:$currentExpire;
+        $response=v2trashApply($serverInfo,$order,$renewInboundSync,$volume,$newExpire,$resetMode);
+    }elseif($serverType == 'marzban'){
         if($resetMode) $response = editMarzbanConfig($server_id, ['remark'=>$remark, 'days'=>$days, 'volume'=>$volume, 'force_active'=>true]);
         else $response = editMarzbanConfig($server_id, ['remark'=>$remark, 'plus_day'=>$appliedDays, 'plus_volume'=>$volume, 'force_active'=>true]);
     }else{
@@ -23073,6 +23100,14 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
         $stmt->execute();
         $stmt->close();
     }
+    // The per-order renewal mutex is still held. Retire only the previous
+    // notification cycle; auxiliary bookkeeping must not replay a paid renewal.
+    try{
+        if(v2raystore_schemaPatchDone('EXPIRY_DUAL_V1')){
+            eqSql("DELETE FROM trash_watch WHERE oid=?",$orderId);
+            eqSql("UPDATE orders_list SET notif_kind='',notif_msg_id=0 WHERE id=?",$orderId);
+        }
+    }catch(Throwable $e){error_log('Renewal notification reset #'.$orderId.': '.$e->getCode());}
     $stmt = $connection->prepare("INSERT INTO `increase_order` VALUES (NULL, ?, ?, ?, ?, ?, ?);");
     if($stmt){
         $stmt->bind_param('iiisii', $uid, $server_id, $inbound_id, $remark, $price, $now);
