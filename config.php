@@ -6323,7 +6323,9 @@ function v2raystore_sanaeiNewNormalizeClientPayload($client){
     if(array_key_exists('enable', $client)){
         $client['enable'] = ($client['enable'] === true || $client['enable'] === 1 || $client['enable'] === '1' || $client['enable'] === 'true' || $client['enable'] === 'on');
     }
-    $client['limitHwid']=0;
+    // Fara 3944: preserve the existing limit; omission means leave unchanged.
+    if(isset($client['limitHwid']) && is_numeric($client['limitHwid'])) $client['limitHwid']=(int)$client['limitHwid'];
+    else unset($client['limitHwid']);
     return $client;
 }
 
@@ -6415,8 +6417,12 @@ function v2raystore_normalizePanelSettingsArray($settings){
 }
 
 function v2raystore_sanaeiRequestJson($server_info, $endpoint, $method = 'GET', $payload = null, $refreshSession = false){
-    if(!isset($GLOBALS['v2_view']) || strtoupper($method)!=='GET')
+    if(!isset($GLOBALS['v2_view'])) return v2viewRequestRaw($server_info,$endpoint,$method,$payload,$refreshSession);
+    if(strtoupper($method)!=='GET' || $refreshSession){
+        // A write may have succeeded even when its HTTP response was lost.
+        $GLOBALS['v2_view']['responses']=[];
         return v2viewRequestRaw($server_info,$endpoint,$method,$payload,$refreshSession);
+    }
     $key=serialize([$server_info['id']??0,$server_info['panel_url']??'',$endpoint,$payload]);
     $cache=&$GLOBALS['v2_view']['responses'];
     if(array_key_exists($key,$cache))return $cache[$key];
