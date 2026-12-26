@@ -22660,7 +22660,7 @@ function v2raystore_restorePayApprovalStateTo($hashId, $state){
     return $ok;
 }
 
-function v2raystore_renewSnapshotFromOrder($order){
+function v2raystore_renewSnapshotFromOrder($order,$sync=[]){
     global $connection;
     if(!is_array($order)) return [];
     $fileid = intval($order['fileid'] ?? 0);
@@ -22679,7 +22679,33 @@ function v2raystore_renewSnapshotFromOrder($order){
     $fallbackVolumeGb = floatval($plan['volume'] ?? 0);
     $totalBytes = (int)floor($fallbackVolumeGb * 1073741824);
     $volumeSource = 'plan_fallback';
-    if(function_exists('v2raystore_rewardInspectOrderQuota')){
+    $central=!empty($sync['applicable']);
+    if($central){
+        if(!empty($sync['trash'])){
+            $live=v2trashSummary($sync['trash']);
+            $totalBytes=$sync['trash']['totalBytes'];
+        }else{
+            $server=$sync['server_info']??[];
+            $mail=$sync['email']??'';
+            $key=trim((string)($order['uuid']??''));
+            $sid=(int)($order['server_id']??0);
+            if($mail==='' || $key==='' || $key==='0' || $sid<=0 || $sid!==($sync['server_id']??0) ||
+               $key!==($sync['uuid']??null) || ($server['type']??'')!=='sanaei_new')return ['error'=>'identity'];
+            // Recheck the resolved identity, never authorize a renewal by display name alone.
+            $known=v2id_known($sid,$key,(string)($order['remark']??''));
+            $obj=v2id_readClient($server,$mail)['obj']??[];
+            $client=$obj['client']??null;
+            if(!is_array($client))return ['error'=>'read'];
+            if(($client['email']??null)!==$mail || !v2id_select([['client'=>$client,'central'=>true]],$known,''))return ['error'=>'identity'];
+            $totalBytes=$client['totalGB']??null;
+            if(!is_int($totalBytes) || $totalBytes<0 || !is_int($client['expiryTime']??null) || !is_bool($client['enable']??null))return ['error'=>'quota'];
+            $live=['enabled'=>$client['enable'],'expire_date'=>v2raystore_panelExpiryToSeconds($client['expiryTime'])];
+            if(is_int($obj['usedTraffic']??null) && $obj['usedTraffic']>=0){
+                $live['remaining_gb']=$totalBytes===0?null:round(max(0,$totalBytes-$obj['usedTraffic'])/1073741824,2);
+            }
+        }
+        $volumeSource='panel';
+    }elseif(function_exists('v2raystore_rewardInspectOrderQuota')){
         $quota = v2raystore_rewardInspectOrderQuota($order);
         if(is_array($quota) && !empty($quota['ok'])){
             $totalBytes = max(0, intval($quota['total_bytes'] ?? 0));
@@ -22689,8 +22715,8 @@ function v2raystore_renewSnapshotFromOrder($order){
 
     $expireDate = intval($order['expire_date'] ?? 0);
     $expireSource = 'database';
-    if(function_exists('v2raystore_getOrderRemainingSummary')){
-        $live = v2raystore_getOrderRemainingSummary($order);
+    if($central || function_exists('v2raystore_getOrderRemainingSummary')){
+        if(!$central)$live = v2raystore_getOrderRemainingSummary($order);
         if(is_array($live) && ($live['enabled']??null)!==null && array_key_exists('expire_date', $live)){
             $expireDate = intval($live['expire_date'] ?? $expireDate);
             $expireSource = 'panel';
@@ -22724,7 +22750,7 @@ function v2raystore_renewSnapshotFromOrder($order){
     ];
 }
 
-function v2raystore_storeRenewSnapshotOnPay($hashId, $payInfo, $order){
+function v2raystore_storeRenewSnapshotOnPay($hashId, $payInfo, $order, $sync=[]){
     global $connection;
     $hashId = trim((string)$hashId);
     if($hashId === '') return [];
@@ -22732,15 +22758,18 @@ function v2raystore_storeRenewSnapshotOnPay($hashId, $payInfo, $order){
     $storedVersion = intval($meta['renew_snapshot']['snapshot_version'] ?? 0);
     // Snapshotهای قدیمی حجم را از پلن می‌گرفتند. تا وقتی تمدید هنوز اجرا نشده،
     // آن‌ها را با وضعیت واقعی پنل جایگزین می‌کنیم.
-    if(empty($meta['renew_snapshot']) || !is_array($meta['renew_snapshot']) || $storedVersion < 2){
-        $meta['renew_snapshot'] = v2raystore_renewSnapshotFromOrder($order);
-        $encoded = json_encode($meta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-        $stmt = $connection->prepare("UPDATE `pays` SET `description` = ? WHERE `hash_id` = ? LIMIT 1");
-        if($stmt){
-            $stmt->bind_param('ss', $encoded, $hashId);
-            $stmt->execute();
-            $stmt->close();
-        }
+    if((!empty($sync['applicable']) && empty($meta['renew_effect'])) || empty($meta['renew_snapshot']) || !is_array($meta['renew_snapshot']) || $storedVersion < 2){
+        try{
+            $meta['renew_snapshot'] = v2raystore_renewSnapshotFromOrder($order,$sync);
+            if(isset($meta['renew_snapshot']['error']))return $meta['renew_snapshot'];
+            $encoded=json_encode($meta,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+            if($encoded===false)return ['error'=>'save'];
+            $stmt=$connection->prepare("UPDATE pays SET description=? WHERE hash_id=? LIMIT 1");
+            if(!$stmt)return ['error'=>'save'];
+            try{
+                if(!$stmt->bind_param('ss',$encoded,$hashId)||!$stmt->execute())return ['error'=>'save'];
+            }finally{$stmt->close();}
+        }catch(Throwable $e){return ['error'=>'read_save'];}
     }
     return $meta['renew_snapshot'];
 }
@@ -23002,9 +23031,12 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
     }
 
     // Snapshot must be stored before changing panel/database so admin can cancel an automatic renewal safely.
-    $renewSnapshot = v2raystore_storeRenewSnapshotOnPay($hashId, $payInfo, $order);
+    $renewSnapshot = v2raystore_storeRenewSnapshotOnPay($hashId, $payInfo, $order, $renewInboundSync);
     if(!is_array($renewSnapshot) || ($renewSnapshot['volume_source'] ?? '') !== 'panel'){
         if(function_exists('v2raystore_rollbackRenewPlanInboundSync')) v2raystore_rollbackRenewPlanInboundSync($renewInboundSync);
+        $reason=$renewSnapshot['error']??'';
+        $details=['identity'=>'شناسهٔ سرویس با حساب پنل مطابقت ندارد.','read'=>'مشخصات کاربر از API و فهرست پنل دریافت نشد.','quota'=>'حجم یا تاریخ یا وضعیت کاربر در پاسخ پنل معتبر نیست.','save'=>'ذخیرهٔ وضعیت قبلی سفارش در دیتابیس ناموفق بود.','read_save'=>'خواندن یا ثبت وضعیت قبلی سرویس خطا داد.'];
+        if(isset($details[$reason]))return $fail($details[$reason].' تمدید انجام نشد.');
         return $fail('حجم واقعی سرویس از پنل خوانده نشد؛ برای جلوگیری از برگشت اشتباه، تمدید انجام نشد. دوباره تلاش کنید.');
     }
 
