@@ -85,6 +85,8 @@ if(empty($userInfo['is_agent']) && $from_id != $admin && empty($userInfo['isAdmi
 
 v2seg_guardSelection();
 v2cfg_handle();
+v2contactMenu();
+v2opsHandle();
 v2hist_handle();
 if(v2raystore_stopPurchaseIfBlocked($data ?? '', $userInfo['step'] ?? '')){
     exit();
@@ -400,6 +402,9 @@ if(preg_match('/^(payCustomWithWallet|payWithWallet|payRenewWithWallet|payIncras
 // Validate old payment buttons before any legacy handler changes the user step.
 if(v2raystore_isCartToCartReceiptStep($data ?? '', $paymentEntryMatch)){
     $entryPay = v2raystore_getPayByHash($paymentEntryMatch[2]);
+    if(($entryPay['type']??'')==='RENEW_ACCOUNT' && (int)$entryPay['user_id']===(int)$from_id && $entryPay['state']==='pending'){
+        v2id_requireRenew(v2raystore_getRenewOrderIdFromPay($entryPay),$from_id);
+    }
     if(!v2raystore_receiptEntryAllowed($entryPay, $from_id, $paymentEntryMatch[1])){
         alert('این درخواست پرداخت دیگر قابل استفاده نیست؛ از منوی اصلی سفارش را انتخاب کنید.', true);
         exit();
@@ -6909,6 +6914,7 @@ if((preg_match('/^discountSelectPlan(\d+)_(\d+)_(\d+)/',$userInfo['step'],$match
         $hash_id = RandomString();
         // Keep earlier pending payments: their buttons and bank transfers remain valid.
         $time = time();
+        v2id_requireRenew($renewOrderId,$from_id);
         $renewDesc = json_encode(['order_id'=>$renewOrderId, 'renew_plan_id'=>intval($id)], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         $stmt = $connection->prepare("INSERT INTO `pays` (`hash_id`, `description`, `user_id`, `type`, `plan_id`, `volume`, `day`, `price`, `request_date`, `state`) VALUES (?, ?, ?, 'RENEW_ACCOUNT', ?, '0', '0', ?, ?, 'pending')");
         $stmt->bind_param("ssiiii", $hash_id, $renewDesc, $from_id, $renewOrderId, $price, $time);
@@ -10700,6 +10706,12 @@ if(preg_match('/sConfigRenewPlan(\d+)_(\d+)/',$data, $match) && ($botState['sell
     // Keep earlier pending payments: their buttons and bank transfers remain valid.
 
     setUser('', 'temp');
+    $legacyServer=v2raystore_orderServerConfig($sid);
+    if(($legacyServer['type']??'')==='sanaei_new'){
+        $check=eqSql("SELECT id FROM orders_list WHERE server_id=? AND userid=? AND BINARY uuid=? AND status=1 LIMIT 2",$sid,$from_id,$uuid);
+        if($check->num_rows!==1){sendMessage('ابتدا کانفیگ را در حساب خود ثبت کنید.');exit;}
+        v2id_requireRenew($check->fetch_assoc()['id'],$from_id);
+    }
     $description = json_encode(["uuid"=>$uuid, "remark"=>$remark, 'marzban' => isset($configInfo['marzban'])],488);
     $time = time();
     $stmt = $connection->prepare("INSERT INTO `pays` (`hash_id`, `description`, `user_id`, `type`, `plan_id`, `volume`, `day`, `price`, `request_date`, `state`)
@@ -12323,8 +12335,9 @@ if(($userInfo['step'] == "searchAgentConfig" || $userInfo['step'] == "searchMyCo
     }
 }
 if(($userInfo['step'] == "searchUsersConfig" && $text != $buttonValues['cancel']) || preg_match('/^userOrderDetails(\d+)_(\d+)/',$data,$match)){
+    if(!v2hist_allowed($from_id)){alert('دسترسی ندارید.',true);exit;}
     if(isset($data)){
-        $stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `id` = ?");
+        $stmt = $connection->prepare("SELECT * FROM orders_list WHERE status=1 AND id=?");
         $stmt->bind_param("i", $match[1]);
     }
     else{
@@ -13243,6 +13256,7 @@ if(preg_match('/^renewAccount(\d+)$/',$data,$match) && $text != $buttonValues['c
         exit();
     }
 
+    v2id_requireRenew($renewOrderId,$from_id);
     $currentServerId = intval($renewOrder['server_id'] ?? 0);
     $stmt = $connection->prepare("SELECT `id`, `title`, `flag`, `active`, `state`, `ucount` FROM `server_info` WHERE `id` = ? LIMIT 1");
     $stmt->bind_param("i", $currentServerId);
@@ -13401,10 +13415,9 @@ if(preg_match('/^discountRenew(\d+)_(\d+)/',$userInfo['step'], $match) || preg_m
     if(!v2seg_planAllowed($fid)){alert('این پلن برای گروه شما فعال نیست.',true);exit;}
     if(!preg_match('/^discountRenew/', $userInfo['step'])){
         $hash_id = RandomString();
-        // Keep earlier pending payments: their buttons and bank transfers remain valid.
-        
+        v2id_requireRenew($oid,$from_id);
         $time = time();
-        $stmt = $connection->prepare("INSERT INTO `pays` (`hash_id`, `user_id`, `type`, `plan_id`, `volume`, `day`, `price`, `request_date`, `state`)
+        $stmt = $connection->prepare("INSERT INTO pays (hash_id,user_id,type,plan_id,volume,day,price,request_date,state)
                                     VALUES (?, ?, 'RENEW_ACCOUNT', ?, '0', '0', ?, ?, 'pending')");
         $stmt->bind_param("siiii", $hash_id, $from_id, $oid, $price, $time);
         v2raystore_executePayInsert($stmt);
@@ -17554,7 +17567,7 @@ function farid_findOrderIdBySearchText($input, $userId = 0, $onlyNonAgent = fals
     $subId = $parsed['sub_id'];
     $uuid = $parsed['uuid'];
 
-    $baseSql = "SELECT id,server_id,uuid,remark,token,inbound_id FROM `orders_list` WHERE 1=1";
+    $baseSql = "SELECT id,server_id,uuid,remark,token,inbound_id,link FROM orders_list WHERE status=1";
     $types = '';
     $vals = [];
     if(intval($userId) > 0){
@@ -17599,15 +17612,31 @@ function farid_findOrderIdBySearchText($input, $userId = 0, $onlyNonAgent = fals
         if($matched)return $matched[0];
     }
 
-    $sql = $baseSql . " AND `remark` LIKE CONCAT('%', ?, '%') ORDER BY `id` DESC LIMIT 1";
-    $types2 = $types . 's';
-    $vals2 = array_merge($vals, [$input]);
-    $stmt = $connection->prepare($sql);
-    farid_bindParamsDynamic($stmt, $types2, $vals2);
-    $stmt->execute();
-    $row = $stmt->get_result()->fetch_assoc();
-    $stmt->close();
-    return $row ? intval($row['id']) : 0;
+    $stmt=$connection->prepare($baseSql);
+    if($types!=='')farid_bindParamsDynamic($stmt,$types,$vals);
+    $stmt->execute();$rows=$stmt->get_result();$stmt->close();
+    $needle=v2id_name($input);$exact=[];$partial=[];
+    $aliasesByKey=[];
+    // Resolve saved panel names, subscription IDs and protocol credentials in one pass.
+    $aliasesQuery=$connection->query("SELECT type,value FROM setting WHERE type LIKE 'CLIENT_ID_%' ORDER BY id");
+    while($alias=$aliasesQuery->fetch_assoc()){
+        $v=json_decode($alias['value'],true);
+        if(is_array($v))$aliasesByKey[$alias['type']]=$v;
+    }
+    $tokens=[$input,$uuid,$subId];
+    foreach(v2id_linkHints($input) as $list)array_push($tokens,...$list);
+    $tokens=array_filter($tokens,fn($v)=>is_string($v)&&strlen($v)>=8);
+    while($row=$rows->fetch_assoc()){
+        $n=v2id_name($row['remark']);
+        $cached=$aliasesByKey[v2id_key($row['server_id'],$row['uuid'],$row['remark'])]??[];
+        $aliases=[$row['uuid'],$row['token']];
+        foreach(['uuid','password','subId'] as $field)if(is_array($cached[$field]??null))array_push($aliases,...$cached[$field]);
+        foreach(v2id_linkHints((string)$row['link']) as $list)array_push($aliases,...$list);
+        if($needle!=='' && ($n===$needle || v2id_name($cached['email']??'')===$needle || array_intersect($tokens,$aliases)))$exact[]=$row['id'];
+        elseif($needle!=='' && stripos($n,$needle)!==false)$partial[]=$row['id'];
+    }
+    $hits=$exact?:$partial;
+    return count($hits)===1?(int)$hits[0]:0;
 }
 
 // ===========================
@@ -19399,6 +19428,8 @@ function farid_switchOrderServer($orderId, $targetServerId, $actorId, $isAdminSw
     $targetServerId = intval($targetServerId);
     $actorId = intval($actorId);
     $isAdminSwitch = (bool)$isAdminSwitch;
+    $switchGuard=v2safeLock($orderId);
+    if(!$switchGuard || v2opsLocked(v2safeOrder($orderId)))return ['ok'=>false,'message'=>'سرویس قفل است یا در حال تغییر است.'];
     $order = v2raystore_switchGetOrder($orderId);
     if(!$order) return ['ok'=>false, 'message'=>'کانفیگ پیدا نشد.'];
     $ownerId = intval($order['userid'] ?? 0);
