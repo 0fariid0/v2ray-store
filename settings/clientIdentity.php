@@ -13,6 +13,40 @@ function v2id_values($client,$central=false){
     return $out;
 }
 function v2id_key($sid,$uuid,$name){return 'CLIENT_ID_'.hash('sha256',(int)$sid.'|'.($uuid!==''&&$uuid!=='0'?$uuid:v2id_name($name)));}
+// Protocol secrets are case sensitive. Only actual RFC-shaped UUIDs can be folded.
+function v2id_uuidKey($v){
+    return preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iD',$v)?strtolower($v):$v;
+}
+function v2id_linkHints($raw){
+    $links=json_decode($raw,true);
+    if(!is_array($links))$links=preg_split('/\R/',is_string($links)?$links:$raw);
+    $out=[];
+    foreach($links as $url){
+        if(!is_string($url))continue;
+        $url=trim($url);
+        $scheme=strtolower((string)parse_url($url,PHP_URL_SCHEME));
+        $user=rawurldecode((string)parse_url($url,PHP_URL_USER));
+        $secret='';$field='password';
+        if($scheme==='vless'){$field='uuid';$secret=$user;}
+        elseif($scheme==='vmess'){
+            $field='uuid';
+            $obj=json_decode((string)base64_decode(strtr(strtok(substr($url,8),'?#')?:'','-_','+/'),true),true);
+            $secret=$obj['id']??$user;
+        }elseif($scheme==='trojan')$secret=$user;
+        elseif($scheme==='ss'){
+            $pair=$user;
+            if($pair==='')$pair=strtok(substr($url,5),'?#')?:'';
+            if(!str_contains($pair,':'))$pair=(string)base64_decode(strtr($pair,'-_','+/'),true);
+            if($user==='' && str_contains($pair,'@'))$pair=substr($pair,0,strrpos($pair,'@'));
+            $secret=explode(':',$pair,2)[1]??'';
+            if(str_starts_with($pair,'2022-') && str_contains($secret,':'))$secret=substr($secret,strrpos($secret,':')+1);
+        }elseif(in_array($scheme,['https','http'],true) && preg_match('~/(?:sub|json)/([^/]+)/?$~',(string)parse_url($url,PHP_URL_PATH),$m)){
+            $field='subId';$secret=rawurldecode($m[1]);
+        }
+        if(is_string($secret)&&strlen($secret)>=8 && strlen($secret)<=512)$out[$field][]=$secret;
+    }
+    return $out;
+}
 function v2id_known($sid,$uuid,$name){
     $saved=json_decode(v2raystore_getSettingValue(v2id_key($sid,$uuid,$name),'{}'),true);
     $known=['uuid'=>[], 'password'=>[], 'subId'=>[]];
@@ -22,14 +56,12 @@ function v2id_known($sid,$uuid,$name){
     // Existing subscription links can bootstrap recovery before aliases were saved.
     global $connection;
     if(isset($connection) && $uuid!=='' && $uuid!=='0'){
-        $q=$connection->prepare('SELECT `token`, `link` FROM `orders_list` WHERE `server_id`=? AND `uuid`=? ORDER BY `id` DESC LIMIT 1');
-        if($q){$q->bind_param('is',$sid,$uuid);$q->execute();$row=$q->get_result()->fetch_assoc();$q->close();
+        $q=$connection->prepare('SELECT `token`, `link` FROM `orders_list` WHERE server_id=? AND uuid=? AND BINARY uuid=BINARY ? ORDER BY id DESC LIMIT 2');
+        if($q){$q->bind_param('iss',$sid,$uuid,$uuid);$q->execute();$rs=$q->get_result();$row=$rs->num_rows===1?$rs->fetch_assoc():null;$q->close();
             $token=trim((string)($row['token']??''));
             if($token!=='' && $token!=='0' && !preg_match('/^[A-Za-z0-9]{30}$/D',$token) && strpos($token,'://')===false)$known['subId'][]=$token;
-            $links=json_decode((string)($row['link']??''),true);
-            foreach(is_array($links)?$links:[] as $link){if(!is_string($link))continue;
-                $path=parse_url($link,PHP_URL_PATH);if(is_string($path)&&preg_match('~/sub/([^/]+)/*$~',$path,$m))$known['subId'][]=rawurldecode($m[1]);
-            }
+            $known['hints']=v2id_linkHints((string)($row['link']??''));
+            if(str_contains($token,'://'))$known['hints']=array_merge_recursive($known['hints'],v2id_linkHints($token));
         }
     }
     return $known;
@@ -42,17 +74,30 @@ function v2id_select($records,$known,$name){
         if(!isset($groups[$email]))$groups[$email]=['email'=>$email,'uuid'=>[],'password'=>[],'subId'=>[]];
         foreach($values as $f=>$vv){
             $groups[$email][$f]=array_values(array_unique(array_merge($groups[$email][$f],$vv)));
-            if(array_intersect($known[$f]??[],$vv))$strong[$email]=true;
+            $keys=$known[$f]??[];
+            if($f==='uuid'){
+                $keys=array_map('v2id_uuidKey',$keys);
+                $vv=array_map('v2id_uuidKey',$vv);
+            }
+            if(array_intersect($keys,$vv))$strong[$email]=true;
         }
         if($name!=='' && v2id_name($email)===v2id_name($name))$names[$email]=true;
     }
     $hits=$strong?:$names;
     if(count($hits)!==1)return null;
     $found=$groups[array_key_first($hits)];
-    if(!$strong && !empty($known['uuid']) && !empty($found['uuid']))return null;
+    if(!$strong && array_filter([$known['uuid']??[], $known['password']??[], $known['subId']??[]])){
+        // A stored link can corroborate a unique name, never redirect an order by itself.
+        $verified=false;
+        foreach(['uuid','password','subId'] as $field){
+            if(array_intersect($found[$field],$known['hints'][$field]??[]))$verified=true;
+        }
+        if(!$verified)return null;
+    }
     return $found;
 }
-function v2id_resolve($sid,$uuid='',$name='',$rows=null,$server=null){
+function v2id_resolve($sid,$uuid='',$name='',$rows=null,$server=null,&$failure=null){
+    $failure='پاسخ کامل برای شناسایی مشتری از پنل دریافت نشد؛ اتصال و دسترسی API را بررسی کنید.';
     $sid=(int)$sid;$uuid=trim((string)$uuid);$name=trim((string)$name);
     if($sid<=0)return null;
     if($name==='')$name=v2raystore_orderRemarkByUuid($sid,$uuid);
@@ -63,13 +108,15 @@ function v2id_resolve($sid,$uuid='',$name='',$rows=null,$server=null){
     if(($server['type']??'')==='sanaei_new' && $name!==''){
         $saved=json_decode(v2raystore_getSettingValue(v2id_key($sid,$uuid,$name),'{}'),true);
         $candidate=(string)($saved['email']??$name);
-        foreach([false,true] as $refresh){
+        // The HTTP helper already refreshes a failed GET once.
+        foreach(array_unique([$candidate,$name,v2id_name($name)]) as $candidate){
+            if($candidate==='')continue;
+            $refresh=false;
             try{$direct=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/get/'.rawurlencode($candidate),'GET',null,$refresh);}catch(Throwable $e){$direct=null;}
-            if(($direct['success']??false)===true)break;
-        }
-        if(($direct['success']??false)===true && is_array($direct['obj']['client']??null)){
-            $found=v2id_select([['client'=>$direct['obj']['client'],'central'=>true]],$known,'');
-            if($found)return v2id_save($sid,$uuid,$name,$found);
+            if(($direct['success']??false)===true && is_array($direct['obj']['client']??null)){
+                $found=v2id_select([['client'=>$direct['obj']['client'],'central'=>true]],$known,'');
+                if($found && $found['email']===$candidate)return v2id_save($sid,$uuid,$name,$found);
+            }
         }
     }
     // The central list retains all three credentials even with detached/disabled inbounds.
@@ -80,7 +127,11 @@ function v2id_resolve($sid,$uuid='',$name='',$rows=null,$server=null){
             foreach($r['obj'] as $c){if(!is_array($c)&&!is_object($c)){$valid=false;break;}$c=(array)$c;$c=(array)($c['client']??$c);if(empty($c['email'])){$valid=false;break;}$records[]=['client'=>$c,'central'=>true];}
             $found=v2id_select($records,$known,$name);
             // A complete central response is authoritative, including ambiguity/not found.
-            if($valid){if(!$found)return null;return v2id_save($sid,$uuid,$name,$found);}
+            if($valid){
+                if($found)return v2id_save($sid,$uuid,$name,$found);
+                $failure='در فهرست پنل تطابق یکتای معتبر پیدا نشد؛ نام و شناسه‌های سفارش را با همان سرور مقایسه کنید.';
+                return null;
+            }
             $records=[];
         }
     }
