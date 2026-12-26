@@ -5,7 +5,8 @@ function v2trashRead($server,$order,$mail=null){
     $key=trim((string)($order['uuid']??''));
     $remark=trim((string)($order['remark']??''));
     if($key===''||$key==='0')return null;
-    if($mail===null){
+    $discover=$mail===null;
+    if($discover){
         $saved=json_decode(v2raystore_getSettingValue(v2id_key($order['server_id'],$key,$remark),'{}'),true);
         $mail=$saved['email']??$remark;
         // The panel email may have changed since the last customer lookup.
@@ -16,6 +17,13 @@ function v2trashRead($server,$order,$mail=null){
     }
     if(!is_string($mail)||$mail==='')return null;
     $r=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/trash/usage','POST',['email'=>$mail,'credential'=>$key]);
+    if($discover && ($r['obj']['absent']??false)===true){
+        foreach(array_unique([$remark,v2id_name($remark)]) as $alt){
+            if($alt===''||$alt===$mail)continue;
+            $fallback=v2trashRead($server,$order,$alt);
+            if($fallback!==false)return $fallback;
+        }
+    }
     if(($r['success']??false)!==true || !is_array($r['obj']??null))return null;
     $v=$r['obj'];
     if(($v['absent']??false)===true)return false;
@@ -45,7 +53,8 @@ function v2trashDetails($order,$info,$adminView){
         ."\n📅 انقضا: ".($v['expiryTime']>0?$date($v['expiryTime']):($v['expiryTime']<0?'از اولین اتصال':'نامحدود'))
         ."\n⏳ مهلت بازیابی: ".$date($v['until'])."\nبا تأیید تمدید، همین سرویس بازیابی می‌شود.";
     $keys=[];
-    if(($botState['renewAccountState']??'off')==='on')$keys[]=[['text'=>'♻️ بازیابی و تمدید','callback_data'=>'renewAccount'.(int)$order['id']]];
+    if($adminView)$keys[]=[['text'=>'📜 تاریخچه','callback_data'=>'cfgHist_open_'.(int)$order['id'].'_0']];
+    if(!$adminView && !v2opsLocked($order) && ($botState['renewAccountState']??'off')==='on')$keys[]=[['text'=>'♻️ بازیابی و تمدید','callback_data'=>'renewAccount'.(int)$order['id']]];
     $keys[]=[['text'=>$buttonValues['back_button']??'بازگشت','callback_data'=>$adminView?'adminConfigsMenu':(!empty($order['agent_bought'])?'agentConfigsList':'mySubscriptions')]];
     return ['msg'=>$msg,'keyboard'=>v2raystore_inlineKeyboardJson($keys)];
 }

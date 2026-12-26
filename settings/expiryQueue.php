@@ -175,9 +175,10 @@ function eqValues($d){
         'seen'=>v2raystore_panelExpiryToSeconds($d['traffic']['lastOnline']??$d['lastOnline']??0),
         'hasTraffic'=>isset($d['traffic']['up'],$d['traffic']['down']),'enabled'=>$c['enable']??null];
 }
-function eqIndex($server){
+function eqIndex($server,&$list=null){
     $r=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/list');
     if(($r['success']??false)!==true || !is_array($r['obj']??null)||!array_is_list($r['obj']))return null;
+    $list=$r;
     $index=[];$names=[];$ambiguous=[];
     foreach($r['obj'] as $row){
         $c=$row['client']??$row;

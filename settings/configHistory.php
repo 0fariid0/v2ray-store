@@ -5,7 +5,10 @@ function v2hist_allowed($actor){
     return v2cfg_isAdmin((int)$actor,$u);
 }
 function v2hist_attach($keys,$order,$actor){
-    if(v2hist_allowed($actor))array_splice($keys,max(0,count($keys)-1),0,[[['text'=>'📜 تاریخچهٔ کانفیگ','callback_data'=>'cfgHist_open_'.(int)$order['id'].'_0']]]);
+    if(!v2hist_allowed($actor))return $keys;
+    if((v2raystore_orderServerConfig($order['server_id'])['type']??'')==='sanaei_new')
+        array_splice($keys,max(0,count($keys)-1),0,v2opsButtons((int)$order['id'],v2opsLocked($order)));
+    array_splice($keys,max(0,count($keys)-1),0,[[['text'=>'📜 تاریخچهٔ کانفیگ','callback_data'=>'cfgHist_open_'.(int)$order['id'].'_0']]]);
     return $keys;
 }
 function v2hist_snapshot($order){
@@ -59,16 +62,27 @@ function v2hist_entry($p){
     $method=(string)($p['payment_method']??'');
     $method=($method==='wallet'||($p['state']??'')==='paid_with_wallet')?'کیف پول':(['card'=>'کارت‌به‌کارت','cart'=>'کارت‌به‌کارت','cart_to_cart'=>'کارت‌به‌کارت','gateway'=>'درگاه پرداخت','crypto'=>'ارز دیجیتال'][$method]??($method!==''?$method:'ثبت نشده'));
     $time=(int)($a['completed_at']??($p['auto_approved_date']??0));$timeLabel=$time>0?'انجام':'ثبت درخواست';if($time<=0)$time=(int)($p['request_date']??0);
-    $text='<b>'.$title.'</b> · '.$timeLabel.' '.$h(v2hist_date($time))."\nپرداخت: ".$h($method).' · '.number_format((int)($p['price']??0))." تومان\nکد: <code>".$h($p['hash_id']??'')."</code>\n";
-    if(in_array($p['state']??'', ['declined','auto_cancelled','cancelled_by_user'],true))$text.="⚠️ این پرداخت لغو شده؛ مقادیر زیر وضعیت زمان عملیات‌اند.\n";
-    $mode=$a['mode']??($e['mode']??'');$volume=$a['volume_gb']??($e['volume_gb']??null);$days=$a['days']??($e['applied_days']??null);
-    if($mode!=='')$text.='روش: '.($mode==='reset'?'ریست به پلن جدید':'افزایشی')."\n";
-    $text.='سقف حجم قبل: '.v2hist_volume($before).' ← '.($mode==='reset'?'حجم پلن جدید: ':'حجم افزوده: ').($volume===null?'ثبت نشده':v2hist_num($volume).' گیگ').' ← سقف بعد: '.v2hist_volume($after)."\n";
-    if(array_key_exists('remaining_gb',$before)||array_key_exists('remaining_gb',$after)){
-        $remaining=function($s){if(!array_key_exists('remaining_gb',$s))return 'ثبت نشده';return $s['remaining_gb']===null?'نامحدود':v2hist_num($s['remaining_gb']).' گیگ';};
-        $text.='باقی‌ماندهٔ حجم: '.$remaining($before).' ← '.$remaining($after)."\n";
+    if(isset($p['operation'])){
+        $v=$p['operation'];
+        $text='<b>'.$h($v['label'])."</b>\n🕒 ".v2hist_date($time).' · مدیر <code>'.(int)$p['actor'].'</code>';
+        if($v['gb'])$text.="\nسقف: ".v2hist_num($v['before']/1073741824).' ← '.v2hist_num($v['after']/1073741824).' گیگ';
+        if($v['days'])$text.="\nانقضا: ".v2hist_date($v['expiry']).' ← '.v2hist_date($v['end']);
+        return $text;
     }
-    $text.='انقضای قبل: '.v2hist_expiry($before)."\n".($mode==='reset'?'مدت پلن جدید: ':'روز افزوده: ').($days===null?'ثبت نشده':(int)$days.' روز')."\nانقضای بعد: ".v2hist_expiry($after);
+    $mode=$a['mode']??($e['mode']??'');$volume=$a['volume_gb']??($e['volume_gb']??null);$days=$a['days']??($e['applied_days']??null);
+    $sign=$mode==='reset'?'':'+';
+    $text='<b>'.$title.'</b>'.($mode==='reset'?' · جایگزینی':'')."\n";
+    if($volume>0)$text.='<code>'.$sign.v2hist_num($volume).' GB</code>  ';
+    if($days>0)$text.='<code>'.$sign.(int)$days.' day</code>';
+    if($method==='ثبت نشده' && !empty($p['receipt_file_id']))$method='کارت‌به‌کارت';
+    if(($p['wallet_used']??0)>0 && $method!=='کیف پول')$method='کارت + کیف پول';
+    $text.="\n🕒 ".$timeLabel.' '.v2hist_date($time)."\n💳 ".number_format((int)$p['price']).' تومان'.($method!=='ثبت نشده'?' · '.$h($method):'');
+    $text.="\n🔖 <code>".$h($p['hash_id']).'</code>';
+    if(in_array($p['state'],['declined','auto_cancelled','cancelled_by_user'],true))$text.="\n⚠️ لغو شده";
+    if(isset($before['volume_bytes'])||isset($after['volume_bytes']))$text.="\nسقف: ".v2hist_volume($before).' ← '.v2hist_volume($after);
+    if(isset($before['remaining_gb'],$after['remaining_gb']))$text.="\nمانده: ".v2hist_num($before['remaining_gb']).' ← '.v2hist_num($after['remaining_gb']).' گیگ';
+    unset($before['created_at'],$after['created_at']);
+    if(isset($before['expire_date'])||isset($after['expire_date']))$text.="\nانقضا: ".v2hist_expiry($before).' ← '.v2hist_expiry($after);
     return $text;
 }
 function v2hist_handle(){
@@ -76,19 +90,23 @@ function v2hist_handle(){
     if(!preg_match('/^cfgHist_(open|page)_(\d{1,12})_(\d{1,9})$/D',(string)($data??''),$m))return;
     if(!v2hist_allowed($from_id)){alert('دسترسی ندارید.',true);exit;}
     $id=(int)$m[2];$offset=(int)$m[3];
-    $order=v2raystore_orderFetchById($id);if(!$order){alert('سرویس پیدا نشد.',true);exit;}
+    $order=v2raystore_orderFetchById($id);if(!$order||$order["status"]!=1){alert('سرویس پیدا نشد.',true);exit;}
     $uid=(int)$order['userid'];
-    $s=$connection->prepare("SELECT id,type,plan_id,description,hash_id,price,state,payment_method,auto_approved_orders,auto_approved_date,request_date FROM pays WHERE user_id=? AND (state IN ('approved','paid','paid_with_wallet') OR (state IN ('declined','auto_cancelled','cancelled_by_user') AND auto_approved_date>0)) ORDER BY id DESC");
+    $s=$connection->prepare("SELECT id,type,plan_id,description,hash_id,price,state,payment_method,receipt_file_id,wallet_used,auto_approved_orders,auto_approved_date,request_date FROM pays WHERE user_id=? AND (state IN ('approved','paid','paid_with_wallet') OR (state IN ('declined','auto_cancelled','cancelled_by_user') AND auto_approved_date>0)) ORDER BY id DESC");
     $s->bind_param('i',$uid);$s->execute();$result=$s->get_result();$payments=[];
     while($p=$result->fetch_assoc())if(v2hist_matches($p,$id))$payments[]=$p;$s->close();
+    $ops=eqSql("SELECT actor,stamp,details FROM cfg_ops WHERE oid=? AND stage='done'",$id);
+    while($row=$ops->fetch_assoc())$payments[]=['operation'=>json_decode($row['details'],true),'actor'=>$row['actor'],'auto_approved_date'=>$row['stamp']];
+    $ts=static function($p){$meta=json_decode($p['description']??'',true);return (int)($meta['service_history']['completed_at']??(($p['auto_approved_date']??0)?:$p['request_date']));};
+    usort($payments,fn($left,$right)=>$ts($right)<=>$ts($left));
     $offset=min($offset,max(0,intdiv(max(0,count($payments)-1),3)*3));
     $name=htmlspecialchars((string)$order['remark'],ENT_QUOTES|ENT_SUBSTITUTE,'UTF-8');
-    $text="📜 <b>تاریخچهٔ کانفیگ</b>\n$name\n🆔 $id · ".count($payments)." سابقه\n\n";
-    foreach(array_slice($payments,$offset,3) as $p)$text.=v2hist_entry($p)."\n────────\n";
+    $text="📜 <b>تاریخچهٔ کانفیگ</b>\n<code>$name</code>\n🆔 $id · ".count($payments)." سابقه\n\n";
+    foreach(array_slice($payments,$offset,3) as $i=>$p)$text.="<b>".($offset+$i+1).".</b> ".v2hist_entry($p)."\n────────\n";
     if(!$payments)$text.="پرداخت مرتبط و قابل‌تأییدی برای این کانفیگ ثبت نشده است.\n";
-    $text.="\n«ثبت نشده» یعنی مقدار تاریخی موجود نیست؛ از پلن فعلی حدس زده نمی‌شود. تغییر مستقیم در پنل در این دفتر ثبت نمی‌شود.";
     $nav=[];if($offset>0)$nav[]=['text'=>'◀️ جدیدتر','callback_data'=>'cfgHist_page_'.$id.'_'.max(0,$offset-3)];if($offset+3<count($payments))$nav[]=['text'=>'قدیمی‌تر ▶️','callback_data'=>'cfgHist_page_'.$id.'_'.($offset+3)];
     $keys=['inline_keyboard'=>$nav?[$nav]:[]];$keys['inline_keyboard'][]=[['text'=>'🔄 تازه‌سازی','callback_data'=>'cfgHist_page_'.$id.'_'.$offset]];
+    $keys['inline_keyboard'][]=[['text'=>'↩️ جزئیات سرویس','callback_data'=>"cfgRefresh_{$id}_a_0"]];
     alert('تاریخچه آماده شد.');
     if($m[1]==='open')sendMessage($text,json_encode($keys,JSON_UNESCAPED_UNICODE),'HTML');else editText($message_id,$text,json_encode($keys,JSON_UNESCAPED_UNICODE),'HTML');
     exit;

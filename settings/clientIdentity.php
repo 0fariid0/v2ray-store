@@ -1,7 +1,7 @@
 <?php
 // Never change panel names or credentials. Resolve first, then use the exact API name.
 function v2id_name($name){
-    $s=preg_replace('/[\s\p{Z}\x{200B}\x{FEFF}]+/u','',(string)$name);
+    $s=preg_replace('/[\s\p{Z}\p{Cf}\x{FE0F}]+/u','',(string)$name);
     return $s===null ? preg_replace('/\s+/','',(string)$name) : $s;
 }
 function v2id_values($client,$central=false){
@@ -35,6 +35,8 @@ function v2id_linkHints($raw){
         }elseif($scheme==='trojan')$secret=$user;
         elseif($scheme==='ss'){
             $pair=$user;
+            $pass=parse_url($url,PHP_URL_PASS);
+            if(is_string($pass))$pair.=':'.rawurldecode($pass);
             if($pair==='')$pair=strtok(substr($url,5),'?#')?:'';
             if(!str_contains($pair,':'))$pair=(string)base64_decode(strtr($pair,'-_','+/'),true);
             if($user==='' && str_contains($pair,'@'))$pair=substr($pair,0,strrpos($pair,'@'));
@@ -67,7 +69,7 @@ function v2id_known($sid,$uuid,$name){
     return $known;
 }
 function v2id_select($records,$known,$name){
-    $groups=[];$strong=[];$names=[];
+    $groups=[];$strong=[];$names=[];$hints=[];
     foreach($records as $record){
         $c=(array)$record['client'];$email=(string)($c['email']??'');if($email==='')continue;
         $values=v2id_values($c,!empty($record['central']));
@@ -80,21 +82,20 @@ function v2id_select($records,$known,$name){
                 $vv=array_map('v2id_uuidKey',$vv);
             }
             if(array_intersect($keys,$vv))$strong[$email]=true;
+            $links=$known['hints'][$f]??[];
+            if($f==='uuid')$links=array_map('v2id_uuidKey',$links);
+            if(array_intersect($links,$vv))$hints[$email][$f]=true;
         }
         if($name!=='' && v2id_name($email)===v2id_name($name))$names[$email]=true;
     }
-    $hits=$strong?:$names;
-    if(count($hits)!==1)return null;
-    $found=$groups[array_key_first($hits)];
-    if(!$strong && array_filter([$known['uuid']??[], $known['password']??[], $known['subId']??[]])){
-        // A stored link can corroborate a unique name, never redirect an order by itself.
-        $verified=false;
-        foreach(['uuid','password','subId'] as $field){
-            if(array_intersect($found[$field],$known['hints'][$field]??[]))$verified=true;
-        }
-        if(!$verified)return null;
+    if(count($strong)>1)return null;
+    if($strong)return $groups[array_key_first($strong)];
+    if(count($hints)===1){
+        $mail=array_key_first($hints);
+        // A single saved URI is not enough to redirect a renamed service.
+        if((count($names)===1 && isset($names[$mail])) || (!$names && count($hints[$mail])>=2))return $groups[$mail];
     }
-    return $found;
+    return null;
 }
 function v2id_resolve($sid,$uuid='',$name='',$rows=null,$server=null,&$failure=null){
     $failure='پاسخ کامل برای شناسایی مشتری از پنل دریافت نشد؛ اتصال و دسترسی API را بررسی کنید.';
@@ -123,8 +124,8 @@ function v2id_resolve($sid,$uuid='',$name='',$rows=null,$server=null,&$failure=n
     if(($server['type']??'')==='sanaei_new'){
         try{$r=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/list','GET');}catch(Throwable $e){$r=null;}
         if(is_array($r)&&($r['success']??false)===true&&is_array($r['obj']??null)){
-            $valid=true;
-            foreach($r['obj'] as $c){if(!is_array($c)&&!is_object($c)){$valid=false;break;}$c=(array)$c;$c=(array)($c['client']??$c);if(empty($c['email'])){$valid=false;break;}$records[]=['client'=>$c,'central'=>true];}
+            $valid=array_is_list($r['obj']);
+            foreach($r['obj'] as $c){if(!is_array($c)&&!is_object($c)){$valid=false;break;}$c=(array)$c;$c=(array)($c['client']??$c);if(!is_string($c['email']??null)||$c['email']===''){$valid=false;break;}$records[]=['client'=>$c,'central'=>true];}
             $found=v2id_select($records,$known,$name);
             // A complete central response is authoritative, including ambiguity/not found.
             if($valid){
@@ -135,6 +136,7 @@ function v2id_resolve($sid,$uuid='',$name='',$rows=null,$server=null,&$failure=n
             $records=[];
         }
     }
+    if(($server['type']??'')==='sanaei_new' && isset($GLOBALS['v2_view']))return null;
     if($rows===null){$j=getJson($sid);$rows=($j&&!empty($j->success)&&is_array($j->obj??null))?$j->obj:null;}
     if(!is_array($rows))return null;
     foreach($rows as $row){
@@ -163,8 +165,8 @@ function v2id_save($sid,$uuid,$name,$found){
 }
 
 // Read-only recovery for panels whose detail endpoint temporarily fails.
-function v2id_readClient($server,$email){
-    $response=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/get/'.rawurlencode($email),'GET');
+function v2id_readClient($server,$email,$listOnly=false){
+    $response=$listOnly?null:v2raystore_sanaeiRequestJson($server,'/panel/api/clients/get/'.rawurlencode($email),'GET');
     $obj=is_array($response)?($response['obj']??null):null;
     if(!empty($response['success']) && is_array($obj) && is_array($obj['client']??null) && ($obj['client']['email']??'')===$email)return $response;
     $list=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/list','GET');
@@ -176,10 +178,60 @@ function v2id_readClient($server,$email){
         if(!is_array($client)||($client['email']??'')!==$email)continue;
         $data=['client'=>$client];
         $traffic=$row['traffic']??null;
-        if(is_array($traffic) && isset($traffic['up'],$traffic['down']) && is_numeric($traffic['up']) && is_numeric($traffic['down']) && $traffic['up']>=0 && $traffic['down']>=0)
+        if(is_array($traffic) && ($traffic['email']??$email)===$email && isset($traffic['up'],$traffic['down']) && is_numeric($traffic['up']) && is_numeric($traffic['down']) && $traffic['up']>=0 && $traffic['down']>=0)
             $data['usedTraffic']=(int)$traffic['up']+(int)$traffic['down'];
         if(array_key_exists('inboundIds',$row))$data['inboundIds']=$row['inboundIds'];
         $matches[]=$data;
     }
     return count($matches)===1?['success'=>true,'obj'=>$matches[0]]:null;
+}
+
+// Only an authoritative, complete list AND explicit negative trash lookups may retire an order.
+// Keep the row for accounting, never delete payments or issue a panel mutation.
+function v2id_hideAbsent($o,$server,$list=null){
+    if(($server['type']??'')!=='sanaei_new'||(int)$o['server_id']!==(int)$server['id']||empty($o['uuid'])||empty($o['remark']))return false;
+    $list??=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/list');
+    if(($list['success']??null)!==true || !is_array($list['obj']??null)||!array_is_list($list['obj']))return false;
+    $sid=$o['server_id'];$uuid=$o['uuid'];$name=$o['remark'];
+    $known=v2id_known($sid,$uuid,$name);
+    $saved=json_decode(v2raystore_getSettingValue(v2id_key($sid,$uuid,$name),'{}'),true);
+    $names=array_unique(array_filter([$name,$saved['email']??'',v2id_name($name)]));
+    $norm=array_map('v2id_name',$names);
+    $seen=[];
+    foreach($list['obj'] as $row){
+        $c=$row['client']??$row;
+        if(!is_array($c)||empty($c['email'])||!isset($c['uuid'],$c['password'],$c['subId'])||isset($seen[$c['email']]))return false;
+        $seen[$c['email']]=true;
+        if(in_array(v2id_name($c['email']),$norm,true))return false;
+        foreach(v2id_values($c,true) as $field=>$values){
+            $keys=array_merge($known[$field]??[],$known['hints'][$field]??[]);
+            if($field==='uuid'){$values=array_map('v2id_uuidKey',$values);$keys=array_map('v2id_uuidKey',$keys);}
+            if(array_intersect($values,$keys))return false;
+        }
+    }
+    $guard=v2safeLock($o['id']);if(!$guard)return false;
+    $fresh=v2safeOrder($o['id']);
+    if(!$fresh||$fresh['status']!=1||eqFingerprint($fresh,$server)!==eqFingerprint($o,$server)||$fresh['remark']!==$name)return false;
+    if(v2raystore_schemaPatchDone('EXPIRY_DUAL_V1')){
+        $pending=eqSql("SELECT oid FROM trash_watch WHERE oid=? AND phase IN ('checking','archived') UNION SELECT oid FROM expiry_watch WHERE oid=? AND phase='checking'",$o['id'],$o['id']);
+        if($pending->num_rows)return false;
+    }
+    if(v2trashRead($server,$fresh)!==false)return false;
+    foreach($names as $mail)if($mail!==($saved['email']??$name) && v2trashRead($server,$fresh,$mail)!==false)return false;
+    return eqSql("UPDATE orders_list SET status=0 WHERE id=? AND status=1 AND server_id=? AND BINARY uuid=? AND BINARY remark=?",$o['id'],$sid,$uuid,$name)===1;
+}
+function v2id_requireRenew($id,$actor){
+    $o=v2safeOrder($id);
+    $why='';
+    if(!$o||$o['status']!=1||(int)$o['userid']!==(int)$actor)$why='این سرویس در دسترس حساب شما نیست.';
+    elseif(v2opsLocked($o))$why='این سرویس توسط مدیر قفل شده است.';
+    else{
+        $server=v2raystore_orderServerConfig($o['server_id']);
+        if(!$server)$why='سرور پیدا نشد.';
+        elseif($server['type']==='sanaei_new'){
+            $state=v2viewScope(fn()=>v2viewSync($o),8);
+            if(empty($state['found']))$why=!empty($state['hidden'])?'این سرویس از پنل حذف شده است.':'پنل سرویس را تأیید نکرد. بعداً دوباره بررسی کنید.';
+        }
+    }
+    if($why!==''){if(!empty($GLOBALS['data']))alert($why,true);else sendMessage($why);exit;}
 }

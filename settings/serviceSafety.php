@@ -36,6 +36,10 @@ function v2safeCentralTraffic($server,$sid,$uuid,$volume,$days,$editType){
     if(!$client || !v2id_select([['client'=>$client,'central'=>true]],$identity,''))return v2safeRejected('اطلاعات کامل سرویس دریافت نشد.');
     foreach(['totalGB','expiryTime','enable'] as $k)if(!array_key_exists($k,$client))return v2safeRejected('اطلاعات سرویس ناقص است.');
     $exact=is_array($editType)?$editType:[];
+    if(isset($exact['expected'])){
+        $v=$exact['expected'];
+        if($email!==$v['email'] || $client['totalGB']!==$v['total'] || $client['expiryTime']!==$v['rawExpiry'] || $client['enable']!==$v['rawEnabled'])return v2safeRejected('سرویس تغییر کرده است.');
+    }
     $reset=$editType==='renew';
     $payload=v2safeClientPayload($client);
     if(array_key_exists('total_bytes',$exact))$payload['totalGB']=(int)$exact['total_bytes'];
@@ -45,6 +49,7 @@ function v2safeCentralTraffic($server,$sid,$uuid,$volume,$days,$editType){
     if($reset||!empty($exact['force_enable']))$payload['enable']=true;
     $response=v2raystore_sanaeiRequestJson($server,'/panel/api/clients/update/'.rawurlencode($email),'POST',$payload);
     if(empty($response['success']))return $response===null?null:(object)$response;
+    if(!empty($response['obj']['nodePending']))return (object)$response;
     if($reset){
         $r=resetClientTraffic($sid,$email,0);
         if(empty($r->success)||!empty(((array)($r->obj??[]))['nodePending']))return (object)['success'=>false,'uncertain'=>true,'msg'=>'حجم و زمان ثبت شد ولی ریست مصرف تأیید نشد.'];

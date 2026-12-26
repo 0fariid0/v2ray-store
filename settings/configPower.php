@@ -105,7 +105,7 @@ function v2cfg_write($order,$server,$live,$target){
     $row['settings']=json_encode($settings,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
     return v2cfg_formRequest($server,$prefix.'/update/'.(int)$row['id'],$row);
 }
-function v2cfg_setPower($orderId,$actorId,$target){
+function v2cfg_setPower($orderId,$actorId,$target,$unlock=false){
     global $connection,$dbName;
     $locked=false;$lock='rotate_order_'.(int)$orderId;
     try{
@@ -115,6 +115,7 @@ function v2cfg_setPower($orderId,$actorId,$target){
         if(!$locked)return ['ok'=>false,'message'=>'این کانفیگ در حال تغییر است؛ دوباره تلاش کنید.'];
         $order=v2cfg_one('SELECT * FROM orders_list WHERE id=? LIMIT 1',$orderId);
         if(!v2cfg_authorized($order,$actorId))return ['ok'=>false,'message'=>'دسترسی تغییر کرده است؛ صفحه را دوباره باز کنید.'];
+        if(v2opsLocked($order) && (!$unlock||!v2hist_allowed($actorId)))return ['ok'=>false,'message'=>'ابتدا مدیر باید قفل سرویس را بردارد.'];
         $server=v2cfg_one('SELECT * FROM server_config WHERE id=? LIMIT 1',$order['server_id']);
         $live=$server?v2cfg_live($order,$server):null;
         if($live===null)return ['ok'=>false,'message'=>'وضعیت معتبر از پنل دریافت نشد؛ تغییری انجام نشد.'];
@@ -145,7 +146,7 @@ function v2cfg_attachButton($keyboard,$order,$actorId,$view='m',$offset=0){
     if(!$allowed)return $keyboard;
     $suffix=(int)$order['id'].'_'.$view.'_'.max(0,(int)$offset);
     $row=[];
-    if($live!==null)$row[]=['text'=>$live['enabled']?'⛔ غیرفعال کردن کانفیگ':'✅ فعال کردن کانفیگ','callback_data'=>'cfgPower_'.(int)$order['id'].'_'.($live['enabled']?'0':'1').'_'.$view.'_'.max(0,(int)$offset)];
+    if($live!==null && !v2opsLocked($order))$row[]=['text'=>$live['enabled']?'⛔ غیرفعال کردن کانفیگ':'✅ فعال کردن کانفیگ','callback_data'=>'cfgPower_'.(int)$order['id'].'_'.($live['enabled']?'0':'1').'_'.$view.'_'.max(0,(int)$offset)];
     $row[]=['text'=>$live===null?'🔄 وضعیت نامشخص؛ تلاش مجدد':'🔄 تازه‌سازی وضعیت','callback_data'=>'cfgRefresh_'.$suffix];
     array_splice($keyboard,max(0,count($keyboard)-1),0,[$row]);
     return $keyboard;

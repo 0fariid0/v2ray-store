@@ -118,7 +118,7 @@ function v2raystore_adminMenuTree(){
         'Content'=>['📝 محتوا و آموزش','adminMainMenu',[
             ['📝 خوش‌آمد و قوانین خرید','adminTextSettings'],['📚 آموزش و سوالات','adminHelpMenu']]],
         'Settings'=>['⚙️ تنظیمات ربات','adminMainMenu',[
-            ['⚙️ امکانات و وضعیت ربات','botSettings'],['🎛 ظاهر و دکمه‌ها','adminAppearanceMenu'],['👤 تنظیمات مشتریان قدیمی','cgLegacySettings'],['🆕 تنظیمات مشتریان جدید','customerGroupsMenu'],['👮 مدیران ربات','adminsList'],['📢 کانال‌ها و گروه گزارش','paymentChannelsSettings']]],
+            ['⚙️ امکانات و وضعیت ربات','botSettings'],['🎛 ظاهر و دکمه‌ها','adminAppearanceMenu'],['👤 تنظیمات مشتریان قدیمی','cgLegacySettings'],['🆕 تنظیمات مشتریان جدید','customerGroupsMenu'],['👮 مدیران ربات','adminsList'],['📢 کانال‌ها و گروه گزارش','paymentChannelsSettings'],['👤 ارتباط برای مشکل رسید','receiptContact']]],
         'Appearance'=>['🎛 ظاهر و دکمه‌ها','adminSettingsMenu',[
             ['➕ دکمه‌های سفارشی','mainMenuButtons'],['🎛 چیدمان دکمه‌ها','userButtonSettings']]],
         'Archive'=>['💾 بکاپ و گزارش گروه','adminMainMenu',[
@@ -163,7 +163,7 @@ function v2raystore_adminMenuKeys($name){
     $buttons = [];
     $agentStates = $name === 'AgentOptions' ? v2raystore_adminBotSettingsState() : [];
     foreach($entry[2] as [$title,$callback]){
-        if($callback === 'adminsList' && (int)$from_id !== (int)$admin) continue;
+        if(in_array($callback,['adminsList','receiptContact'],true) && (int)$from_id !== (int)$admin) continue;
         if($name === 'AgentOptions'){
             $key = substr($callback, strlen('changeBot'));
             $fallback = $key === 'agentSellState' ? ($agentStates['sellState'] ?? 'off') : 'off';

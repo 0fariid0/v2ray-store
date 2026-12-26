@@ -99,7 +99,7 @@ function v2viewHttp($curl){
     return curl_exec($curl);
 }
 
-function v2viewSync($order){
+function v2viewSync($order,$updateDb=true){
     $server=v2raystore_orderServerConfig($order['server_id']);
     if(($server['type']??'')!=='sanaei_new')return v2raystore_syncOrderExpiryFromPanel($order,true);
     if(v2raystore_schemaPatchDone('EXPIRY_DUAL_V1')){
@@ -110,12 +110,14 @@ function v2viewSync($order){
     }
     $snapshot=v2raystore_sanaeiNewDetailSnapshot($server,$order);
     if(!$snapshot){
-        if($trash=v2trashRead($server,$order))return v2trashSummary($trash);
+        $trash=v2trashRead($server,$order);
+        if($trash)return v2trashSummary($trash);
+        if($updateDb && $trash===false && v2id_hideAbsent($order,$server))return ['hidden'=>true,'found'=>false,'checked'=>false];
         // Missing/partial data during a view is never proof of deletion.
         return ['found'=>false,'checked'=>false];
     }
     $expire=$snapshot['expire_date'];
-    if($expire>0 && $expire!=(int)$order['expire_date']){
+    if($updateDb && $expire>0 && $expire!=(int)$order['expire_date']){
         eqSql('UPDATE orders_list SET expire_date=?,notif=0 WHERE id=? AND server_id=? AND BINARY uuid=? AND expire_date=?',
             $expire,$order['id'],$order['server_id'],$order['uuid'],$order['expire_date']);
     }

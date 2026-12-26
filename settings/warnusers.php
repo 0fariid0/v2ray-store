@@ -110,13 +110,28 @@ function v2raystore_warn_order_state($order){
 
     if($serverType==='sanaei_new'){
         // One central snapshot per panel, not multiple inbound downloads per order.
-        static $indexes=[];
+        static $indexes=[],$lists=[];
         if(!array_key_exists($server_id,$indexes)){
-            $indexes[$server_id]=eqIndex($serverConfig);
+            $indexes[$server_id]=eqIndex($serverConfig,$lists[$server_id]);
             try{v2viewWrite($serverConfig,$indexes[$server_id]);}
             catch(Throwable $e){error_log('List hints unavailable: '.$e->getCode());}
         }
         $v=$indexes[$server_id][$uuid]??null;
+        if(!$v && is_array($indexes[$server_id]) && !str_starts_with($order['notif_kind']??'','trash_')){
+            $key=v2id_key($server_id,$uuid,$remark);
+            $saved=json_decode(v2raystore_getSettingValue($key,'{}'),true);
+            foreach(array_merge($saved['uuid']??[],$saved['password']??[]) as $alt){
+                $candidate=$indexes[$server_id][$alt]??null;
+                if($candidate && $candidate['mail']===($saved['email']??'')){$v=$candidate;break;}
+            }
+            if(!$v){
+                $next=(int)v2raystore_getSettingValue('CHECK_ABSENT_'.$order['id'],0);
+                if($next<=time() && microtime(true)<($GLOBALS['missingUntil']??0)){
+                    v2raystore_setSettingValue('CHECK_ABSENT_'.$order['id'],(string)(time()+3600));
+                    v2viewScope(fn()=>v2id_hideAbsent($order,$serverConfig,$lists[$server_id]),3);
+                }
+            }
+        }
         if($v && !isset($v['used']))$v=eqRead($order,$serverConfig,$v['mail']);
         if(!$v || !isset($v['used']))return $state;
         $state['found']=$state['logged_in']=true;
@@ -411,6 +426,7 @@ $stmt->execute();
 $orders = $stmt->get_result();
 $stmt->close();
 
+$missingUntil=microtime(true)+12;
 if($orders){
     if($orders->num_rows>0){
         while ($order = $orders->fetch_assoc()){
