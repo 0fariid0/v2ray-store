@@ -2624,14 +2624,14 @@ function v2raystore_prepareRenewPlanInboundSync($serverId, $plan, $order, $serve
     $email = trim((string)($order['remark'] ?? ''));
     $uuid = trim((string)($order['uuid'] ?? ''));
     $oldInbound = intval($order['inbound_id'] ?? 0);
-    $identity=v2id_resolve($serverId,$uuid,$email,$liveRows,$serverInfo);
+    $identity=v2id_resolve($serverId,$uuid,$email,$liveRows,$serverInfo,$identityError);
     if(!$identity && ($archived=v2trashRead($serverInfo,$order))){
         return ['ok'=>true,'applicable'=>true,'changed'=>true,'trash'=>$archived,
             'desired_ids'=>$desiredIds,'primary_inbound_id'=>$desiredIds[0]];
     }
     $email=$identity['email']??'';
     if($email === ''){
-        return ['ok'=>false, 'applicable'=>true, 'message'=>'شناسه Client برای Sync Inbound پیدا نشد.'];
+        return ['ok'=>false, 'applicable'=>true, 'message'=>$identityError ?? 'شناسه مشتری تأیید نشد.'];
     }
 
     $state = v2raystore_renewClientInboundState($serverId, $serverInfo, $email, $uuid, $liveRows);
@@ -15522,6 +15522,15 @@ function v2raystore_addInboundAccountMulti($server_id, $client_id, $inbound_ids,
         'inboundIds' => array_values($validIds)
     ];
     $decoded = v2raystore_sanaeiRequestJson($server_info, '/panel/api/clients/add', 'POST', $payload);
+    // Preserve independent SS/Trojan password and subscription ID before any inbound is disabled.
+    if(($decoded['success']??false)===true && (string)$client_id!=='' && (string)$client_id!=='0'
+        && ($client['id']??null)===$client_id && !empty($client['email'])){
+        try{
+            $aliases=v2id_values($client);
+            $aliases['email']=$client['email'];
+            v2id_save($server_id,$client_id,$remark,$aliases);
+        }catch(Throwable $e){error_log('Could not cache newly created service identifiers');}
+    }
     if(is_array($decoded)){
         return json_decode(json_encode($decoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
     }
