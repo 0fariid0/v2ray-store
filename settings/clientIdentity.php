@@ -224,6 +224,7 @@ function v2id_requireRenew($id,$actor){
     $o=v2safeOrder($id);
     $why='';
     if(!$o||$o['status']!=1||(int)$o['userid']!==(int)$actor)$why='این سرویس در دسترس حساب شما نیست.';
+    elseif(v2trialOrder($o)){sendMessage('اکانت تست قابل تمدید نیست.',v2raystore_inlineKeyboardJson([v2trialBuy()]));exit;}
     elseif(v2opsLocked($o))$why='این سرویس توسط مدیر قفل شده است.';
     else{
         $server=v2raystore_orderServerConfig($o['server_id']);

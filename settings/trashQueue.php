@@ -101,6 +101,10 @@ function tqNotify($o,$w,$v,$deadline){
     $rows=[];
     if(($botState['renewAccountState']??'off')==='on')$rows[]=[['text'=>'♻️ بازیابی و تمدید','callback_data'=>'renewAccount'.$o['id']]];
     $rows[]=[['text'=>'📦 کانفیگ‌های من','callback_data'=>empty($o['agent_bought'])?'mySubscriptions':'agentConfigsList']];
+    if(v2trialOrder($o)){
+        $msg=v2trialMessage();
+        $rows=[v2trialBuy()];
+    }
     $keys=json_encode(['inline_keyboard'=>$rows],JSON_UNESCAPED_UNICODE);
     $mid=0;
     if($old && str_starts_with($prev,'finished_')){

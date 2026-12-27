@@ -1,6 +1,7 @@
 <?php
 function v2opsLocked($o){return !empty($o['admin_locked']);}
 function v2opsButtons($id,$locked){
+    if(v2trialOrder(v2safeOrder($id)))return [[['text'=>$locked?'🔓 رفع قفل':'🔒 قفل سرویس','callback_data'=>'ops_'.($locked?'u':'l')."_$id"]]];
     return [
         [['text'=>'➕ حجم','callback_data'=>"ops_g_$id"],['text'=>'➕ زمان','callback_data'=>"ops_d_$id"]],
         [['text'=>'♻️ تمدید دستی','callback_data'=>"ops_r_$id"],['text'=>$locked?'🔓 رفع قفل':'🔒 قفل سرویس','callback_data'=>'ops_'.($locked?'u':'l')."_$id"]]
@@ -21,6 +22,7 @@ function v2opsRun($m,$actor,$mid){
     if(!$guard){alert('سرویس در حال تغییر است.',true);return;}
     $o=v2safeOrder($id);
     if(!$o||$o['status']!=1){alert('سرویس پیدا نشد.',true);return;}
+    if(in_array($kind,['g','d','r'],true) && v2trialOrder($o)){alert('اکانت تست قابل تمدید نیست.',true);return;}
     $server=v2raystore_orderServerConfig($o['server_id']);
     if(($server['type']??'')!=='sanaei_new'){alert('این ابزار مخصوص پنل جدید است.',true);return;}
     if(v2opsLocked($o)!==($kind==='u')){alert('وضعیت قفل را دوباره بررسی کنید.',true);return;}

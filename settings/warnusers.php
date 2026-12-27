@@ -278,7 +278,7 @@ function v2raystore_warn_h($value){
 }
 
 function v2raystore_warn_is_test_order($order){
-    return intval($order['amount'] ?? 0) <= 0;
+    return v2trialOrder($order);
 }
 
 function v2raystore_warn_gb_text($bytes){
@@ -313,7 +313,8 @@ function v2raystore_warn_delete_previous_message($order){
 
 function v2raystore_warn_action_keyboard($order){
     global $botState;
-    if(!is_array($order) || v2raystore_warn_is_test_order($order)) return null;
+    if(!is_array($order))return null;
+    if(v2trialOrder($order))return v2raystore_inlineKeyboardJson([v2trialBuy()]);
     $orderId = intval($order['id'] ?? 0);
     if($orderId <= 0) return null;
 
@@ -379,17 +380,13 @@ function v2raystore_warn_build_low_message($order, $kind, $leftBytes, $expiryTim
 
 function v2raystore_warn_build_finished_message($order, $finishKind){
     $remark = v2raystore_warn_h($order['remark'] ?? '');
-    $isTest = v2raystore_warn_is_test_order($order);
+    if(v2trialOrder($order))return v2trialMessage();
     if($finishKind === 'finished_volume'){
-        if($isTest){
-            return "⛔️ <b>حجم اکانت تست شما تمام شد</b>\n\n🔮 نام اکانت تست: <code>{$remark}</code>\n\nحجم اکانت تست شما به پایان رسید. برای ادامه استفاده، می‌توانید از منوی ربات سرویس اصلی خریداری کنید.";
-        }
+
         return "⛔️ <b>حجم اکانت شما تمام شد</b>\n\n🔮 نام اکانت: <code>{$remark}</code>\n\nحجم این اکانت تمام شده است. برای ادامه استفاده، از بخش «کانفیگ‌های من» افزایش حجم بزنید یا سرویس جدید تهیه کنید.";
     }
 
-    if($isTest){
-        return "⏰ <b>مدت اکانت تست شما تمام شد</b>\n\n🔮 نام اکانت تست: <code>{$remark}</code>\n\nمدت اعتبار اکانت تست شما به پایان رسید. برای ادامه استفاده، می‌توانید سرویس اصلی خریداری کنید.";
-    }
+
     return "⏰ <b>مدت اکانت شما تمام شد</b>\n\n🔮 نام اکانت: <code>{$remark}</code>\n\nمدت اعتبار این اکانت تمام شده است. برای ادامه استفاده، از بخش «کانفیگ‌های من» سرویس را تمدید کنید یا سرویس جدید تهیه کنید.";
 }
 
@@ -473,7 +470,8 @@ if($orders){
                 if($finishKind !== ''){
                     // A healthy trash queue owns this message. If the panel rejects
                     // the transfer, keep the ordinary expiry warning as a fallback.
-                    if(($state['server_type']??'')==='sanaei_new' && tqOwnsWarning($orderId))continue;
+                    if(($state['server_type']??'')==='sanaei_new' && !v2trialOrder($order) && tqOwnsWarning($orderId))continue;
+                    if(str_starts_with($storedKind,'trash_') && v2trialOrder($order))continue;
                     if(str_starts_with($storedKind,'finished_') && (int)$order['notif_msg_id']>0)continue;
                     $msg = v2raystore_warn_build_finished_message($order, $finishKind);
                     v2raystore_warn_send_or_replace($order, $finishKind, $msg, -2, v2raystore_warn_action_keyboard($order));

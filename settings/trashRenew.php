@@ -1,4 +1,26 @@
 <?php
+function v2trialOrder($o){
+    if(!is_array($o) || !isset($o['amount']) || (float)$o['amount']!=0)return false;
+    if(empty($o['id']))return false;
+    $row=eqSql('SELECT EXISTS(SELECT 1 FROM test_account_usage WHERE order_id=?) AS trial,
+        (SELECT price FROM server_plans WHERE id=?) AS price',$o['id'],$o['fileid']??0)->fetch_assoc();
+    if(!empty($row['trial']))return true;
+    if(isset($row['price']))return (float)$row['price']==0;
+    return empty($o['agent_bought']) && preg_match('/^test-/i',trim($o['remark']??''))===1;
+}
+function v2trialLookup($sid,$uuid){
+    if(!$sid || !$uuid || $uuid==='0')return false;
+    $q=eqSql('SELECT id,amount,remark,agent_bought,fileid FROM orders_list WHERE server_id=? AND uuid=? AND amount=0 AND status=1',$sid,$uuid);
+    while($o=$q->fetch_assoc())if(v2trialOrder($o))return true;
+    return false;
+}
+function v2trialMessage(){
+    return "⏳ اکانت تست شما تموم شد.\nاگه از سرویس رضایت داشتید، از دکمه زیر خرید کنید.";
+}
+function v2trialBuy(){
+    return [['text'=>'🛒 خرید سرویس','callback_data'=>'buySubscription','style'=>'success']];
+}
+
 // Only the approved renewal path calls the mutation endpoint.
 function v2trashRead($server,$order,$mail=null){
     if(($server['type']??'')!=='sanaei_new')return null;
@@ -52,13 +74,17 @@ function v2trashDetails($order,$info,$adminView){
         ."\n📊 مصرف: ".$fmt($used)."\n🔋 باقی‌مانده: ".($total?$fmt(max(0,$total-$used)):'نامحدود')
         ."\n📅 انقضا: ".($v['expiryTime']>0?$date($v['expiryTime']):($v['expiryTime']<0?'از اولین اتصال':'نامحدود'))
         ."\n⏳ مهلت بازیابی: ".$date($v['until'])."\nبا تأیید تمدید، همین سرویس بازیابی می‌شود.";
+    $trial=v2trialOrder($order);
+    if($trial)$msg=$adminView?explode("\n⏳",$msg,2)[0]:v2trialMessage();
     $keys=[];
+    if($trial && !$adminView)$keys[]=v2trialBuy();
     if($adminView)$keys[]=[['text'=>'📜 تاریخچه','callback_data'=>'cfgHist_open_'.(int)$order['id'].'_0']];
-    if(!$adminView && !v2opsLocked($order) && ($botState['renewAccountState']??'off')==='on')$keys[]=[['text'=>'♻️ بازیابی و تمدید','callback_data'=>'renewAccount'.(int)$order['id']]];
+    if(!$trial && !$adminView && !v2opsLocked($order) && ($botState['renewAccountState']??'off')==='on')$keys[]=[['text'=>'♻️ بازیابی و تمدید','callback_data'=>'renewAccount'.(int)$order['id']]];
     $keys[]=[['text'=>$buttonValues['back_button']??'بازگشت','callback_data'=>$adminView?'adminConfigsMenu':(!empty($order['agent_bought'])?'agentConfigsList':'mySubscriptions')]];
     return ['msg'=>$msg,'keyboard'=>v2raystore_inlineKeyboardJson($keys)];
 }
 function v2trashApply($server,$order,$sync,$volume,$expiry,$reset){
+    if(v2trialOrder($order))return (object)['success'=>false,'msg'=>'اکانت تست قابل تمدید نیست.'];
     $v=$sync['trash'];
     $added=(int)floor($volume*1073741824);
     if($added<0 || $expiry<0)return (object)['success'=>false,'msg'=>'پلن نامعتبر'];
