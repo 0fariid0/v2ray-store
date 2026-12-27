@@ -5522,6 +5522,7 @@ function v2raystore_smartRenewCandidateFromOrders($ordersRows){
     if(function_exists('v2raystore_botFeatureEnabled') && !v2raystore_botFeatureEnabled('smartRenewState', 'on')) return null;
     if(!is_array($ordersRows) || count($ordersRows) == 0) return null;
     $now = time();
+    $ordersRows=array_filter($ordersRows,static fn($o)=>!v2trialOrder($o));
     $best = null; $bestScore = PHP_INT_MAX;
     foreach($ordersRows as $o){
         if(!is_array($o) || intval($o['status'] ?? 0) != 1) continue;
@@ -13339,6 +13340,7 @@ function v2renderCustomerOrderDetails($from_id, $id, $offset = 0){
 			[
                 ['text' => $buttonValues['selected_protocol'], 'callback_data' => "v2raystore"],
             ]:[]));
+        $trial=v2trialOrder($order);
         if($found){
             if($inbound_id == 0){
                 if($protocol == 'trojan') {
@@ -13352,7 +13354,7 @@ function v2renderCustomerOrderDetails($from_id, $id, $offset = 0){
                         
                         $temp = array();
                         if($price != 0 && $agentBought == true){
-                            if($botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
+                            if(!$trial && $botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
                             if($switchLocationAllowedForOrder) $temp[] = ['text' => $buttonValues['change_config_location'], 'callback_data' => "switchLocation{$id}"];
                         }
                         if(count($temp)>0) array_push($keyboard, $temp);
@@ -13368,7 +13370,7 @@ function v2renderCustomerOrderDetails($from_id, $id, $offset = 0){
                         
                         $temp = array();
                         if($price != 0 || $agentBought == true){
-                            if($botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
+                            if(!$trial && $botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
                             if($switchLocationAllowedForOrder) $temp[] = ['text' => $buttonValues['change_config_location'], 'callback_data' => "switchLocation{$id}" ];
                         }
                         if(count($temp)>0) array_push($keyboard, $temp);
@@ -13385,7 +13387,7 @@ function v2renderCustomerOrderDetails($from_id, $id, $offset = 0){
                         
                         $temp = array();
                         if($price != 0 || $agentBought == true){
-                            if($botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
+                            if(!$trial && $botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
                             if($switchLocationAllowedForOrder) $temp[] = ['text' => $buttonValues['change_config_location'], 'callback_data' => "switchLocation{$id}" ];
                         }
                         if(count($temp)>0) array_push($keyboard, $temp);
@@ -13400,7 +13402,7 @@ function v2renderCustomerOrderDetails($from_id, $id, $offset = 0){
                         
                         $temp = array();
                         if($price != 0 || $agentBought == true){
-                            if($botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
+                            if(!$trial && $botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
                             if($switchLocationAllowedForOrder) $temp[] = ['text' => $buttonValues['change_config_location'], 'callback_data' => "switchLocation{$id}" ];
                         }
                         if(count($temp)>0) array_push($keyboard, $temp);
@@ -13425,7 +13427,7 @@ function v2renderCustomerOrderDetails($from_id, $id, $offset = 0){
                         
                         $temp = array();
                         if($price != 0 || $agentBought == true){
-                            if($botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
+                            if(!$trial && $botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
                             if($switchLocationAllowedForOrder && $rahgozar != true) $temp[] = ['text' => $buttonValues['change_config_location'], 'callback_data' => "switchLocation{$id}" ];
                         }
                         if(count($temp)>0) array_push($keyboard, $temp);
@@ -13441,7 +13443,7 @@ function v2renderCustomerOrderDetails($from_id, $id, $offset = 0){
                 
                 $temp = array();
                 if($price != 0 || $agentBought == true){
-                    if($botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
+                    if(!$trial && $botState['renewAccountState']=="on") $temp[] = ['text' => $buttonValues['renew_config'], 'callback_data' => "renewAccount$id" ];
                     if($switchLocationAllowedForOrder && $rahgozar != true) $temp[] = ['text' => $buttonValues['change_config_location'], 'callback_data' => "switchLocation{$id}" ];
                 }
                 if(count($temp)>0) array_push($keyboard, $temp);
@@ -13472,8 +13474,8 @@ function v2renderCustomerOrderDetails($from_id, $id, $offset = 0){
         
         if($found){
             $extrakey = [];
-            if($botState['increaseVolumeState']=="on" && ($price != 0 || $agentBought == true)) $extrakey[] = ['text' => $buttonValues['increase_config_volume'], 'callback_data' => "increaseAVolume{$id}"];
-            if($botState['increaseTimeState']=="on" && ($price != 0 || $agentBought == true)) $extrakey[] = ['text' => $buttonValues['increase_config_days'], 'callback_data' => "increaseADay{$id}"];
+            if(!$trial && $botState['increaseVolumeState']=="on" && ($price != 0 || $agentBought == true)) $extrakey[] = ['text' => $buttonValues['increase_config_volume'], 'callback_data' => "increaseAVolume{$id}"];
+            if(!$trial && $botState['increaseTimeState']=="on" && ($price != 0 || $agentBought == true)) $extrakey[] = ['text' => $buttonValues['increase_config_days'], 'callback_data' => "increaseADay{$id}"];
             $keyboard[] = $extrakey;
             
              
@@ -13491,6 +13493,7 @@ function v2renderCustomerOrderDetails($from_id, $id, $offset = 0){
         if(function_exists('v2raystore_botFeatureEnabled') && v2raystore_botFeatureEnabled('configDiagnosticsState', 'on')){
             $keyboard[] = [['text' => '🛠 وصل نمیشه؟ بررسی خودکار', 'callback_data' => "diagnoseConfig" . $id]];
         }
+        if($trial)$keyboard[]=v2trialBuy();
         $keyboard[] = [['text' => $buttonValues['delete_config'], 'callback_data' => "deleteMyConfig" . $id]];
 
         $keyboard[] = [['text' => $buttonValues['back_button'], 'callback_data' => ($agentBought == true?"agentConfigsList":"mySubscriptions")]];
@@ -23001,6 +23004,7 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
     $order = $stmt->get_result()->fetch_assoc();
     $stmt->close();
     if(!$order || (int)$order['status']!==1 || (int)$order['userid']!==$uid)return $fail('سرویس فعال متعلق به این سفارش پیدا نشد.');
+    if(v2trialOrder($order))return $fail('اکانت تست قابل تمدید نیست.');
     if(v2opsLocked($order))return $fail('تمدید سرویس قفل‌شده توسط مدیر مجاز نیست.');
 
     $renewPlanId = v2raystore_getRenewPlanIdFromPay($payInfo, $order);
@@ -23360,6 +23364,7 @@ function v2raystore_approveSentOrderByHash($hashId, $auto = false){
         $remark = $configInfo['remark'] ?? '';
         $isMarzban = !empty($configInfo['marzban']);
         $renewInbound = intval($payInfo['volume']);
+        if(v2trialLookup($server_id,$uuid))return $fail('اکانت تست قابل تمدید نیست.');
         $q=$connection->prepare("SELECT id FROM orders_list WHERE server_id=? AND userid=? AND uuid=? LIMIT 2");
         $q->bind_param('iis',$server_id,$uid,$uuid);$q->execute();$ids=$q->get_result();$legacyId=$ids->num_rows===1?(int)$ids->fetch_assoc()['id']:0;$q->close();
         if($legacyId){
@@ -23698,6 +23703,7 @@ function v2raystore_approveIncreaseVolumePayByHash($hashId, $auto = false){
     $stmt->execute();
     $orderInfo = $stmt->get_result()->fetch_assoc();
     $stmt->close();
+    if(v2trialOrder($orderInfo))return $fail('اکانت تست قابل تمدید نیست.');
     if(!$orderInfo || (int)$orderInfo['status']!==1 || (int)$orderInfo['userid']!==$uid || v2opsLocked($orderInfo))return $fail('سرویس پیدا نشد یا قفل است.');
 
     $server_id = intval($orderInfo['server_id'] ?? 0);
@@ -23881,6 +23887,7 @@ function v2raystore_approveIncreaseDayPayByHash($hashId, $auto = false){
     $stmt->execute();
     $orderInfo = $stmt->get_result()->fetch_assoc();
     $stmt->close();
+    if(v2trialOrder($orderInfo))return $fail('اکانت تست قابل تمدید نیست.');
     if(!$orderInfo || (int)$orderInfo['status']!==1 || (int)$orderInfo['userid']!==$uid || v2opsLocked($orderInfo))return $fail('سرویس پیدا نشد یا قفل است.');
 
     $server_id = intval($orderInfo['server_id']);

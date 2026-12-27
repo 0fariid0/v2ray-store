@@ -10522,6 +10522,7 @@ if($userInfo['step'] == "showAccount" and $text != $buttonValues['cancel']){
          sendMessage("ای وای ، اطلاعاتت اشتباهه 😔",$cancelKey);
     }else{
         setUser();
+        $canRenew= !v2trialLookup($serverId,$configLocation['uuid']??'') && $botState['renewAccountState']==='on';
         $keys = json_encode(['inline_keyboard'=>array_merge([
         [
             ['text'=>$state??" ",'callback_data'=>"v2raystore"],
@@ -10559,18 +10560,18 @@ if($userInfo['step'] == "showAccount" and $text != $buttonValues['cancel']){
             ['text'=>$expiryDay??" ",'callback_data'=>"v2raystore"],
             ['text'=>"تعداد روز باقیمانده",'callback_data'=>"v2raystore"],
             ],
-        (($botState['renewAccountState'] == "on" && $botState['updateConfigLinkState'] == "on")?
+        (($canRenew && $botState['updateConfigLinkState'] == "on")?
             [
                 ['text'=>$buttonValues['renew_config'],'callback_data'=>"sConfigRenew" . $serverId],
                 ['text'=>$buttonValues['update_config_connection'],'callback_data'=>"sConfigUpdate" . $serverId],
                 ]:[]
                 ),
-        (($botState['renewAccountState'] != "on" && $botState['updateConfigLinkState'] == "on")?
+        ((!$canRenew && $botState['updateConfigLinkState'] == "on")?
             [
                 ['text'=>$buttonValues['update_config_connection'],'callback_data'=>"sConfigUpdate" . $serverId]
                 ]:[]
                 ),
-        (($botState['renewAccountState'] == "on" && $botState['updateConfigLinkState'] != "on")?
+        (($canRenew && $botState['updateConfigLinkState'] != "on")?
             [
                 ['text'=>$buttonValues['renew_config'],'callback_data'=>"sConfigRenew" . $serverId]
                 ]:[]
@@ -10594,6 +10595,7 @@ if(preg_match('/sConfigRenew(\d+)/', $data,$match)){
     $uuid = $configInfo['uuid'];
     $remark = $configInfo['remark'];
 
+    if(v2trialLookup($server_id,$uuid)){sendMessage('اکانت تست قابل تمدید نیست.',v2raystore_inlineKeyboardJson([v2trialBuy()]));exit;}
     if(isset($configInfo['marzban'])){
         $stmt = $connection->prepare("SELECT * FROM `server_plans` WHERE `server_id` = ? AND `custom_sni` LIKE '%inbounds%' AND `active` = 1 AND `price` != 0" . v2seg_planSql() . "");
         $stmt->bind_param("i", $server_id);
@@ -10706,6 +10708,7 @@ if(preg_match('/sConfigRenewPlan(\d+)_(\d+)/',$data, $match) && ($botState['sell
     // Keep earlier pending payments: their buttons and bank transfers remain valid.
 
     setUser('', 'temp');
+    if(v2trialLookup($sid,$uuid)){sendMessage('اکانت تست قابل تمدید نیست.',v2raystore_inlineKeyboardJson([v2trialBuy()]));exit;}
     $legacyServer=v2raystore_orderServerConfig($sid);
     if(($legacyServer['type']??'')==='sanaei_new'){
         $check=eqSql("SELECT id FROM orders_list WHERE server_id=? AND userid=? AND BINARY uuid=? AND status=1 LIMIT 2",$sid,$from_id,$uuid);
@@ -12184,9 +12187,9 @@ if($data == 'mySubscriptions' || $data == "agentConfigsList" || preg_match('/^(c
     $page_first_result = ($page - 1) * $results_per_page;
 
     if($isAgentConfigList){
-        $stmt = $connection->prepare("SELECT id,server_id,uuid,remark,status,expire_date,notif,last_online_at,last_online_state,last_online_text,last_online_checked_at FROM `orders_list` WHERE `userid`=? AND `status`=1 ORDER BY `id` DESC LIMIT ?, ?");
+        $stmt = $connection->prepare("SELECT id,fileid,amount,agent_bought,server_id,uuid,remark,status,expire_date,notif,last_online_at,last_online_state,last_online_text,last_online_checked_at FROM `orders_list` WHERE `userid`=? AND `status`=1 ORDER BY `id` DESC LIMIT ?, ?");
     }else{
-        $stmt = $connection->prepare("SELECT id,server_id,uuid,remark,status,expire_date,notif,last_online_at,last_online_state,last_online_text,last_online_checked_at FROM `orders_list` WHERE `userid`=? AND `status`=1 AND `agent_bought` = 0 ORDER BY `id` DESC LIMIT ?, ?");
+        $stmt = $connection->prepare("SELECT id,fileid,amount,agent_bought,server_id,uuid,remark,status,expire_date,notif,last_online_at,last_online_state,last_online_text,last_online_checked_at FROM `orders_list` WHERE `userid`=? AND `status`=1 AND `agent_bought` = 0 ORDER BY `id` DESC LIMIT ?, ?");
     }
     $stmt->bind_param("sii", $from_id, $page_first_result, $results_per_page);
     $stmt->execute();
@@ -12510,7 +12513,7 @@ if(preg_match('/^diagnoseConfig(\d+)$/', $data, $match)){
             $keys[] = [['text'=>'🔄 بروزرسانی کانفیگ', 'callback_data'=>'updateConfigConnectionLink' . $oid]];
         }
         if($expire <= time() || (is_array($summary) && isset($summary['remaining_gb']) && $summary['remaining_gb'] !== null && floatval($summary['remaining_gb']) <= 0)){
-            $keys[] = [['text'=>'🔥 تمدید سرویس', 'callback_data'=>'renewAccount' . $oid]];
+            $keys[] = v2trialOrder($order)?v2trialBuy():[['text'=>'🔥 تمدید سرویس', 'callback_data'=>'renewAccount' . $oid]];
         }
     }
     $msg = "🛠 <b>بررسی خودکار کانفیگ</b>\n\n" . implode("\n", $problems);
