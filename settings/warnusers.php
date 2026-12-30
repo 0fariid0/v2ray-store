@@ -9,10 +9,9 @@ if(!eqSql('SELECT GET_LOCK(?,0)',$warnKey)->fetch_row()[0])exit;
 try{expiryRun(true);}catch(Throwable $e){error_log('Expiry fallback: '.$e->getCode());}
 $time = time();
 
-if(file_exists("warnOffset.txt")) $warnOffset = intval(file_get_contents("warnOffset.txt"));
-else $warnOffset = 0;
-$limit = 100;
-
+$warnCursor=(int)v2raystore_getSettingValue('DESK_WARN_CURSOR',0);
+$warnUntil=microtime(true)+42;
+$limit=100;
 function v2raystore_warn_array_value($obj, $key, $default = null){
     if(function_exists('v2raystore_arrayValue')) return v2raystore_arrayValue($obj, $key, $default);
     if(is_array($obj) && array_key_exists($key, $obj)) return $obj[$key];
@@ -417,8 +416,8 @@ function v2raystore_warn_remove_orphan_if_checked($order, $state, $notify = true
     return true;
 }
 
-$stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `status`=1 ORDER BY `id` ASC LIMIT ? OFFSET ?");
-$stmt->bind_param("ii", $limit, $warnOffset);
+$stmt = $connection->prepare("SELECT * FROM `orders_list` WHERE `status`=1 AND id>? ORDER BY id ASC LIMIT 500");
+$stmt->bind_param('i',$warnCursor);
 $stmt->execute();
 $orders = $stmt->get_result();
 $stmt->close();
@@ -426,7 +425,10 @@ $stmt->close();
 $missingUntil=microtime(true)+12;
 if($orders){
     if($orders->num_rows>0){
+        $paused=false;
         while ($order = $orders->fetch_assoc()){
+            if(microtime(true)>=$warnUntil){$paused=true;break;}
+            $warnCursor=(int)$order['id'];
             // Fetch the panel snapshot before taking the renewal mutex.
             try{$state=v2raystore_warn_order_state($order);}
             catch(Throwable $e){continue;}
@@ -509,13 +511,12 @@ if($orders){
                 error_log('Warning worker #'.$order['id'].': '.$e->getCode().' line '.$e->getLine());
             }finally{eqSql('SELECT RELEASE_LOCK(?)',$guard);}
         }
-        file_put_contents("warnOffset.txt", $orders->num_rows<$limit?0:$warnOffset+$limit);
-    }else{
-        if(file_exists('warnOffset.txt')) unlink('warnOffset.txt');
-    }
+        if(!$paused && $orders->num_rows<500)$warnCursor=0;
+    }else $warnCursor=0;
+    v2raystore_setSettingValue('DESK_WARN_CURSOR',$warnCursor);
+    v2raystore_setSettingValue('DESK_WARN_OK',time());
 }
 
-// پاکسازی مستقل رکوردهایی که از پنل حذف شده‌اند؛ این بخش به گزینه حذف خودکار وابسته نیست.
 if(file_exists("orphanOffset.txt")) $orphanOffset = intval(file_get_contents("orphanOffset.txt"));
 else $orphanOffset = 0;
 $stmt = $connection->prepare("SELECT o.* FROM orders_list o JOIN server_config s ON s.id=o.server_id WHERE o.status=1 AND s.type<>'sanaei_new' ORDER BY o.id ASC LIMIT ? OFFSET ?");

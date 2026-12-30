@@ -689,6 +689,7 @@ function v2seg_dashboardKeys($g){
         // Buyer lists and transfers live in the Users category.
         if(!v2seg_adminGroupEnabled($g))$items[]=['⚙️ تنظیمات و فعال‌سازی','customerGroupsMenu'];
     }
+    if($g==='legacy')array_unshift($items,['🩺 مرکز مدیریت','desk_home'],['🔎 جست‌وجوی سراسری','desk_find']);
     $buttons=[];foreach($items as [$t,$d])$buttons[]=['text'=>$t,'callback_data'=>$d];
     $rows=array_chunk($buttons,2);
     $rows[]=v2seg_adminGroupEnabled('new') ? [['text'=>'⬅️ انتخاب گروه','callback_data'=>'adminMainMenu']] : [['text'=>'⬅️ بازگشت','callback_data'=>$g==='legacy'?'mainMenu':'cgManage_legacy']];

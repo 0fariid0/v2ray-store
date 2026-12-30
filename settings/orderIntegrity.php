@@ -157,7 +157,7 @@ function v2raystore_runWalletPayment($hashId, $route, $userId){
 function v2raystore_holdApprovalForReview($hashId){
     global $connection;
     if(v2raystore_walletApprovalOwns($hashId))$GLOBALS['v2raystore_wallet_attempt']['uncertain']=true;
-    $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'approval_review' WHERE `hash_id` = ? AND `state` IN ('processing','auto_processing','wallet_processing')");
+    $stmt = $connection->prepare("UPDATE `pays` SET desk_notice=IF(state='auto_processing',0,UNIX_TIMESTAMP()), `state` = 'approval_review' WHERE `hash_id` = ? AND `state` IN ('processing','auto_processing','wallet_processing')");
     $stmt->bind_param('s', $hashId);
     $stmt->execute();
     $stmt->close();
@@ -233,7 +233,7 @@ function v2raystore_beginDeferredWallet($pay){
     return ['guard'=>$guard];
 }
 
-function v2raystore_finishDeferredWallet($pay, $auto, $now, $orders){
+function v2raystore_finishDeferredWallet($pay, $auto, $now, $orders, $recovery=null){
     global $connection;
     $fullWallet = v2raystore_walletApprovalOwns((string)$pay['hash_id']);
     $quote = (int)($pay['wallet_quote'] ?? 0);
@@ -241,6 +241,16 @@ function v2raystore_finishDeferredWallet($pay, $auto, $now, $orders){
     $state = $fullWallet ? 'wallet_processing' : ($auto ? 'auto_processing' : 'processing');
     $id = (int)$pay['id'];
     $uid = (int)$pay['user_id'];
+    if($recovery!==null){
+        if($pay['state']!=='approval_review' || empty($pay['desk_settle']) || json_decode($pay['desk_settle'],true)!==$recovery)return false;
+        $fullWallet=$recovery['wallet'];
+        if(!$fullWallet && $quote<=0)return false;
+        $state='approval_review';
+    }elseif($fullWallet || $quote>0){
+        // Record completed fulfillment before settling. Never replay a panel write.
+        $proof=json_encode(['orders'=>$orders,'stamp'=>$now,'auto'=>$auto,'price'=>$total,'quote'=>$quote,'wallet'=>$fullWallet,'uid'=>$uid]);
+        if(eqSql("UPDATE pays SET desk_settle=? WHERE id=? AND user_id=? AND state=? AND desk_settle IS NULL",$proof,$id,$uid,$state)!==1)return false;
+    }
     if(!$fullWallet && $quote === 0){
         $stmt = $connection->prepare("UPDATE pays SET state='approved',delivery_due=UNIX_TIMESTAMP()+180,auto_approved=?,auto_approved_date=?,
             auto_approved_orders=?,approval_error=NULL,approval_error_date=0 WHERE id=? AND state=? AND wallet_quote=0");
@@ -250,10 +260,10 @@ function v2raystore_finishDeferredWallet($pay, $auto, $now, $orders){
         $cash = $fullWallet ? $total : $total-$due;
         $used = $fullWallet ? (int)($pay['wallet_used'] ?? 0) : $quote;
         $stmt = $connection->prepare("UPDATE pays p JOIN users u ON u.userid=p.user_id
-            SET u.wallet=u.wallet-?,p.price=?,p.wallet_used=?,p.wallet_quote=0,p.state='approved',p.delivery_due=UNIX_TIMESTAMP()+180,
+            SET p.desk_settle=NULL,u.wallet=u.wallet-?,p.price=?,p.wallet_used=?,p.wallet_quote=0,p.state='approved',p.delivery_due=UNIX_TIMESTAMP()+180,
             p.auto_approved=?,p.auto_approved_date=?,p.auto_approved_orders=?,p.approval_error=NULL,p.approval_error_date=0
             WHERE p.id=? AND p.user_id=? AND p.state=? AND p.wallet_quote=? AND p.price=?
-              AND u.wallet>=? AND (?=1 OR COALESCE(p.receipt_file_id,'')<>'')");
+              AND p.desk_settle IS NOT NULL AND u.wallet>=? AND (?=1 OR COALESCE(p.receipt_file_id,'')<>'')");
         $pure = $fullWallet ? 1 : 0;
         $stmt->bind_param('iiiiisiisiiii',$due,$cash,$used,$auto,$now,$orders,$id,$uid,$state,$quote,$total,$due,$pure);
     }

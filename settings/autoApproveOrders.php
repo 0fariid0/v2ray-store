@@ -40,3 +40,8 @@ if(function_exists('v2raystore_processAutoApproveOrders')){
     // force=false یعنی فقط سفارش‌هایی که واقعاً زمانشان رسیده تأیید می‌شوند.
     v2raystore_processAutoApproveOrders(false, 10);
 }
+
+try{
+    if(!$delay)v2raystore_setSettingValue('DESK_PAY_OK',time());
+    v2deskDrain();
+}catch(Throwable $e){error_log('Desk queue: '.$e->getCode());}

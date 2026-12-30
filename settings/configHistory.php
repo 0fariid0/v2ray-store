@@ -76,7 +76,7 @@ function v2hist_entry($p){
     if($days>0)$text.='<code>'.$sign.(int)$days.' day</code>';
     if($method==='ثبت نشده' && !empty($p['receipt_file_id']))$method='کارت‌به‌کارت';
     if(($p['wallet_used']??0)>0 && $method!=='کیف پول')$method='کارت + کیف پول';
-    $text.="\n🕒 ".$timeLabel.' '.v2hist_date($time)."\n💳 ".number_format((int)$p['price']).' تومان'.($method!=='ثبت نشده'?' · '.$h($method):'');
+    $text.="\n🕒 ".$timeLabel.' '.v2hist_date($time)."\n💳 ".v2deskPrice($p).($method!=='ثبت نشده'?' · '.$h($method):'');
     $text.="\n🔖 <code>".$h($p['hash_id']).'</code>';
     if(in_array($p['state'],['declined','auto_cancelled','cancelled_by_user'],true))$text.="\n⚠️ لغو شده";
     if(isset($before['volume_bytes'])||isset($after['volume_bytes']))$text.="\nسقف: ".v2hist_volume($before).' ← '.v2hist_volume($after);
@@ -92,8 +92,9 @@ function v2hist_handle(){
     $id=(int)$m[2];$offset=(int)$m[3];
     $order=v2raystore_orderFetchById($id);if(!$order||$order["status"]!=1){alert('سرویس پیدا نشد.',true);exit;}
     $uid=(int)$order['userid'];
-    $s=$connection->prepare("SELECT id,type,plan_id,description,hash_id,price,state,payment_method,receipt_file_id,wallet_used,auto_approved_orders,auto_approved_date,request_date FROM pays WHERE user_id=? AND (state IN ('approved','paid','paid_with_wallet') OR (state IN ('declined','auto_cancelled','cancelled_by_user') AND auto_approved_date>0)) ORDER BY id DESC");
-    $s->bind_param('i',$uid);$s->execute();$result=$s->get_result();$payments=[];
+    $s=$connection->prepare("SELECT id,type,plan_id,description,hash_id,price,state,payment_method,receipt_file_id,wallet_used,auto_approved_orders,auto_approved_date,request_date FROM pays WHERE user_id=? AND (plan_id=? OR type LIKE ? OR type LIKE ? OR auto_approved_orders LIKE ? OR description LIKE ?) AND (state IN ('approved','paid','paid_with_wallet') OR (state IN ('declined','auto_cancelled','cancelled_by_user') AND auto_approved_date>0)) ORDER BY id DESC");
+    $v="INCREASE_VOLUME_".$id."_%";$d="INCREASE_DAY_".$id."_%";$like="%".$id."%";
+    $s->bind_param('iissss',$uid,$id,$v,$d,$like,$like);$s->execute();$result=$s->get_result();$payments=[];
     while($p=$result->fetch_assoc())if(v2hist_matches($p,$id))$payments[]=$p;$s->close();
     $ops=eqSql("SELECT actor,stamp,details FROM cfg_ops WHERE oid=? AND stage='done'",$id);
     while($row=$ops->fetch_assoc())$payments[]=['operation'=>json_decode($row['details'],true),'actor'=>$row['actor'],'auto_approved_date'=>$row['stamp']];

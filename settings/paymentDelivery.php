@@ -97,14 +97,15 @@ function v2storeDeliverPayment($hash,$result=null){
             $save($due);
         }
         if($job['status'] && $job['report'] && $job['customer']) $save(0);
-        elseif($job['attempt']>=6){
+        elseif($job['attempt']===6){
             $failed=[];
             if(!$job['status']) $failed[]='ویرایش رسید مدیریت';
             if(!$job['report']) $failed[]='گزارش آمار: '.$job['error'];
             if(!$job['customer'])$failed[]='ارسال لینک مشتری';
-            $save(0);
+            $save(max($due,time()+3600));
             bot('sendMessage',['chat_id'=>$admin,'text'=>"⚠️ پس از چند تلاش، تحویل پیام تأیید نشد.\nکد پرداخت: $hash\n".implode("\n",$failed)."\nسفارش ثبت شده است؛ دوباره تأیید نکنید."]);
         }
+        elseif($job['attempt']>6)$save(max($due,time()+21600));
         return $job['report'];
     }catch(Throwable $e){
         error_log('Payment notification interrupted: '.$hash.' code='.$e->getCode());

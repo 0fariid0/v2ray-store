@@ -251,6 +251,10 @@ function eqFinish($o,$server,$w,$trash=false){
         eqSql('DELETE FROM trash_watch WHERE oid=?',$o['id']);
         $connection->commit();
     }catch(Throwable $e){$connection->rollback();throw $e;}
+    if((int)$o['amount']>0 && empty($o['agent_bought'])){
+        try{eqSql('INSERT INTO desk_expired(uid,ended) VALUES(?,?) ON DUPLICATE KEY UPDATE ended=GREATEST(ended,VALUES(ended))',$o['userid'],$w['ended']?:time());}
+        catch(Throwable $e){error_log('Expired customer summary unavailable');}
+    }
 }
 function eqDeleteIfDue($id,$p){
     $w=eqSql('SELECT * FROM expiry_watch WHERE oid=?',$id)->fetch_assoc();
