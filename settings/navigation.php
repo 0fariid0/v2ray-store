@@ -1,20 +1,40 @@
 <?php
 // The preview and the final write share the same eligibility checks.
-function v2oldFilter(){
-    return "p.state='sent' AND p.sent_date>0 AND p.receipt_file_id<>'' AND p.hash_id<>''
-        AND COALESCE(p.payid,'')='' AND p.wallet_used=0 AND p.payment_method<>'wallet'
-        AND p.desk_settle IS NULL AND p.auto_approved=0 AND p.auto_approved_date=0
-        AND COALESCE(p.auto_approved_orders,'') IN ('','[]') AND p.delivery_due=0
-        AND NOT EXISTS(SELECT 1 FROM orders_list o WHERE o.auto_pay_hash=CAST(p.hash_id AS BINARY))";
+function v2oldReason(){
+    return "CASE
+        WHEN COALESCE(p.payid,'')<>'' OR COALESCE(p.auto_approved,0)<>0 OR COALESCE(p.auto_approved_date,0)<>0
+          OR COALESCE(TRIM(p.auto_approved_orders),'') NOT IN ('','[]') OR p.delivery_due<>0 THEN 'پرداخت یا تحویل ثبت‌شده'
+        WHEN COALESCE(p.wallet_used,0)<>0 OR COALESCE(p.payment_method,'')='wallet' OR COALESCE(p.desk_settle,'')<>'' THEN 'کیف پول یا تسویه'
+        WHEN COALESCE(p.hash_id,'')='' THEN 'بدون کد پرداخت'
+        WHEN EXISTS(SELECT 1 FROM orders_list o WHERE o.auto_pay_hash=CAST(p.hash_id AS BINARY)) THEN 'سفارش متصل'
+        ELSE '' END";
 }
-function v2oldPreview($uid,$days){
+function v2oldStamp(){
+    return "COALESCE(NULLIF(p.sent_date,0),p.request_date,0)";
+}
+function v2oldFingerprint(){
+    return "SHA2(CONCAT_WS(':',p.hash_id,p.user_id,COALESCE(p.receipt_file_id,''),p.price,COALESCE(p.sent_date,0),p.request_date),256)";
+}
+function v2oldPreview($uid,$days,$legacy=false){
     $token=bin2hex(random_bytes(12));
     $cut=time()-86400*$days;
+    $stamp=v2oldStamp();
+    $reason=v2oldReason();
+    $fingerprint=v2oldFingerprint();
+    $mode=$legacy?'COALESCE(p.sent_date,0)=0':'p.sent_date>0';
     eqSql("DELETE FROM v2_old_receipts WHERE stamp<UNIX_TIMESTAMP()-300");
     $n=eqSql("INSERT INTO v2_old_receipts(token,uid,stamp,cutoff,oid,sent,fingerprint)
-        SELECT ?,?,UNIX_TIMESTAMP(),?,p.id,p.sent_date,SHA2(CONCAT_WS(':',p.hash_id,p.user_id,p.receipt_file_id,p.price),256)
-        FROM pays p WHERE p.sent_date<? AND ".v2oldFilter(),$token,$uid,$cut,$cut);
-    return [$token,$n,$cut];
+        SELECT ?,?,UNIX_TIMESTAMP(),?,p.id,$stamp,$fingerprint
+        FROM pays p WHERE p.state='sent' AND $mode AND $stamp>0 AND $stamp<? AND ($reason)=''",$token,$uid,$cut,$cut);
+    $counts=[];
+    $q=eqSql("SELECT CASE WHEN $stamp<=0 THEN 'بدون تاریخ معتبر'
+        WHEN $stamp>=? THEN 'جدیدتر از مهلت'
+        WHEN ($reason)<>'' THEN ($reason)
+        WHEN COALESCE(p.sent_date,0)=0 THEN 'فقط تاریخ سفارش'
+        ELSE 'دارای تاریخ رسید' END category,COUNT(*) n
+        FROM pays p WHERE p.state='sent' GROUP BY category",$cut);
+    while($row=$q->fetch_assoc())$counts[$row['category']]=(int)$row['n'];
+    return [$token,$n,$cut,$counts];
 }
 function v2oldApply($uid,$token){
     $n=eqSql("UPDATE pays p JOIN v2_old_receipts r ON p.id=r.oid
@@ -22,9 +42,8 @@ function v2oldApply($uid,$token){
         p.wallet_quote=0,p.duplicate_receipt_pending=0,p.desk_hold=0,p.desk_missing=NULL,
         p.receipt_due=0,p.fail_due=0,p.desk_notice=0
         WHERE r.token=? AND r.uid=? AND r.stamp>UNIX_TIMESTAMP()-300
-        AND p.sent_date=r.sent AND p.sent_date<r.cutoff
-        AND r.fingerprint=SHA2(CONCAT_WS(':',p.hash_id,p.user_id,p.receipt_file_id,p.price),256)
-        AND ".v2oldFilter(),$token,$uid);
+        AND p.state='sent' AND r.sent>0 AND r.sent<r.cutoff AND ".v2oldStamp()."=r.sent
+        AND r.fingerprint=".v2oldFingerprint()." AND (".v2oldReason().")=''",$token,$uid);
     eqSql("DELETE FROM v2_old_receipts WHERE token=? AND uid=?",$token,$uid);
     return $n;
 }
@@ -38,13 +57,21 @@ function v2oldHandle(){
             $n=v2oldApply($admin,$m[1]);
             $msg=$n?"✅ $n رسید قدیمی بدون پیام به مشتری رد شد.":"تغییری انجام نشد. پیش‌نمایش منقضی شده یا وضعیت رسیدها تغییر کرده است.";
             $rows[]=[['text'=>'بررسی دوباره','callback_data'=>'oldRcpt']];
-        }elseif(preg_match('/^oldRcpt(7|30|60|90)?$/D',$data,$m)){
-            $days=(int)($m[1]??30);
-            [$token,$n,$cut]=v2oldPreview($admin,$days);
+        }elseif(preg_match('/^oldRcpt(L)?(7|30|60|90)?$/D',$data,$m)){
+            $days=(int)($m[2]??30);
+            $legacy=!empty($m[1]);
+            $prefix=$legacy?'oldRcptL':'oldRcpt';
+            [$token,$n,$cut,$counts]=v2oldPreview($admin,$days,$legacy);
             $date=jdate('Y/m/d H:i',$cut);
-            $msg="🧹 رد بی‌صدای رسیدهای قدیمی\n\nارسال‌شده قبل از $date (بیش از $days روز)\nتعداد قابل رد: $n\n\nفقط رسیدهای منتظر تأیید بدون برداشت کیف پول یا سفارش متصل رد می‌شوند. سابقه می‌ماند و پیامی به مشتری نمی‌رود.\nاعتبار تأیید: ۵ دقیقه";
-            foreach([7,30,60,90] as $d)$rows[0][]=['text'=>($days===$d?'✓ ':'')."$d روز",'callback_data'=>"oldRcpt$d"];
-            if($n)$rows[]=[['text'=>"رد همهٔ $n رسید قدیمی بدون پیام",'style'=>'danger','callback_data'=>'oldRcptDo'.$token]];
+            $basis=$legacy?'تاریخ سفارش (زمان ارسال رسید ثبت نشده)':'تاریخ ارسال رسید';
+            $msg="🧹 رد بی‌صدای رسیدهای قدیمی\nملاک: $basis\nقبل از $date · بیش از $days روز\n\nکل رسیدهای منتظر: ".array_sum($counts);
+            foreach($counts as $label=>$count)$msg.="\n• $label: $count";
+            $msg.="\n\n<b>قابل رد در این بخش: $n</b>";
+            if($legacy)$msg.="\n⚠️ زمان ارسال این رسیدها مشخص نیست و ممکن است دیرتر از سفارش ارسال شده باشند.";
+            $msg.="\nسابقه می‌ماند و پیامی به مشتری نمی‌رود. اعتبار تأیید: ۵ دقیقه";
+            foreach([7,30,60,90] as $d)$rows[0][]=['text'=>($days===$d?'✓ ':'')."$d روز",'callback_data'=>$prefix.$d];
+            if($legacy || !empty($counts['فقط تاریخ سفارش']))$rows[]=[['text'=>$legacy?'نمایش رسیدهای تاریخ‌دار':'بررسی جداگانه با تاریخ سفارش','callback_data'=>($legacy?'oldRcpt':'oldRcptL').$days]];
+            if($n)$rows[]=[['text'=>$legacy?"رد $n مورد بر اساس تاریخ سفارش":"رد همهٔ $n رسید قدیمی بدون پیام",'style'=>'danger','callback_data'=>'oldRcptDo'.$token]];
         }else exit;
     }catch(Throwable $e){
         error_log('receipt cleanup: '.$e->getCode());
@@ -63,13 +90,13 @@ function v2navRead($raw,$staff){
     if(!$staff)return false;
     if(preg_match('/^admin([A-Za-z]+)Menu$/D',$cb,$m))return isset(v2raystore_adminMenuTree()[$m[1]]);
     return v2raystore_isAdminReadScreen($cb)
-        || preg_match('/^(managePanel|cg(?:Manage|Stats|Common|Broadcast)_(legacy|new)|cgCustomers_(legacy|new)_\d+|cgBuyers_\d+|cgLegacySettings|cgNewReports|cgNewPayments|cgReportChoose_(summary|day)|receiptDuplicateSettings|reportChannelSettingsMenu|reportBackupSettingsMenu|reportPanelDbBackupMenu|autoApproveTypesMenu|autoApproveBlockedUsers|receiptContact|userOrderDetails\d+_\d+|oldRcpt(?:7|30|60|90)?)$/D',$cb)
+        || preg_match('/^(managePanel|cg(?:Manage|Stats|Common|Broadcast)_(legacy|new)|cgCustomers_(legacy|new)_\d+|cgBuyers_\d+|cgLegacySettings|cgNewReports|cgNewPayments|cgReportChoose_(summary|day)|receiptDuplicateSettings|reportChannelSettingsMenu|reportBackupSettingsMenu|reportPanelDbBackupMenu|autoApproveTypesMenu|autoApproveBlockedUsers|receiptContact|userOrderDetails\d+_\d+|oldRcptL?(?:7|30|60|90)?)$/D',$cb)
         || preg_match('/^desk_(home|(?:errors|queue|seen|findpage|lost|health)_\d+|pay_\d+(?:_(?:home|(?:errors|queue|seen|findpage)_\d+))?)$/D',$cb)
         || preg_match('/^monthlyReport(?:Menu_(?:summary|day)|Year_(?:summary|day)_\d{4}|Month_day_\d{4}_\d{1,2})(?:_cg_(all|legacy|new))?$/D',$cb);
 }
 function v2navFamily($cb){
     $cb=v2navPlain($cb);
-    foreach(['mySubscriptions|changeOrdersPage\d+','agentConfigsList|changeAgentOrder\d+','agentsList|nextAgentList\d+','serversSetting|nextServerPage\d+','categoriesSetting|nextCategoryPage\d+','oldRcpt\d*'] as $family)
+    foreach(['mySubscriptions|changeOrdersPage\d+','agentConfigsList|changeAgentOrder\d+','agentsList|nextAgentList\d+','serversSetting|nextServerPage\d+','categoriesSetting|nextCategoryPage\d+','oldRcptL?\d*'] as $family)
         if(preg_match('/^(?:'.$family.')$/D',$cb))return $family;
     if(preg_match('/^((?:userOrderDetails|orderDetails)\d+)_\d+$/D',$cb,$m))return $m[1];
     return preg_replace('/^((?:desk_(?:errors|queue|seen|findpage|lost|health)|cgCustomers_(?:new|legacy)|cgBuyers)_)\d+$/D','$1',$cb);
