@@ -62,6 +62,7 @@ if($robotState == "off" && $from_id != $admin){
     exit();
 }
 v2raystore_normalizeAdminCallback();
+v2deskHandle();
 v2seg_reportRoute();
 v2raystore_handleAdminNavigation();
 if(($from_id == $admin || !empty($userInfo['isAdmin'])) && expiryMenu($data??'', $text??'', $userInfo['step']??'', $message_id??0))exit();
@@ -489,9 +490,6 @@ if(function_exists('v2raystore_isCartToCartReceiptStep') && isset($update->messa
     exit();
 }
 
-if(function_exists('v2raystore_processAutoApproveOrders')){
-    v2raystore_processAutoApproveOrders(false, 2);
-}
 if($data == 'autoApproveOrdersMenu' && ($from_id == $admin || $userInfo['isAdmin'] == true)){
     editText($message_id, v2raystore_getAutoApproveMenuText(), v2raystore_getAutoApproveMenuKeys(), 'HTML');
     exit();

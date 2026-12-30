@@ -14,6 +14,7 @@ require_once __DIR__ . '/settings/configPower.php';
 require_once __DIR__ . '/settings/clientIdentity.php';
 require_once __DIR__ . '/settings/configHistory.php';
 require_once __DIR__ . '/settings/adminService.php';
+require_once __DIR__ . '/settings/desk.php';
 require_once __DIR__ . '/settings/orderIntegrity.php';
 require_once __DIR__ . '/settings/paymentDelivery.php';
 require_once __DIR__ . '/settings/serviceSafety.php';
@@ -8202,6 +8203,7 @@ function v2raystore_receiptCheckMenuText(){
     $s = v2raystore_receiptCheckSettings();
     return "🧾 <b>بررسی فیش‌های تکراری</b>\n\n" .
         "وضعیت بررسی: <b>" . ($s['enabled'] ? '🟢 روشن' : '🔴 خاموش') . "</b>\n" .
+        (v2deskStrict()?"رسید تکراری یا بررسی ناقص فقط با تأیید مدیر انجام می‌شود.\n":"") .
         "مدت نگهداری سوابق: <b>" . intval($s['days']) . " روز</b>\n" .
         "روش بررسی: <b>تطبیق فایل کامل رسید، بدون مقایسهٔ قالب</b>\n\n" .
         "یادآوری بررسی فیش: <b>" . ($s['reminders'] ? '🟢 روشن' : '🔴 خاموش') . "</b>\n\n" .
@@ -8213,6 +8215,7 @@ function v2raystore_receiptCheckMenuKeys(){
     $s = v2raystore_receiptCheckSettings();
     return json_encode(['inline_keyboard'=>[
         [['text'=>($s['enabled'] ? '🟢 بررسی روشن' : '🔴 بررسی خاموش'), 'callback_data'=>'toggleReceiptDuplicateCheck']],
+        [['text'=>v2deskStrict()?'🛑 مشکوک: فقط دستی':($s['enabled']?'⚠️ مشکوک: فقط هشدار':'بررسی خاموش است'),'callback_data'=>'desk_policy']],
         [['text'=>($s['reminders'] ? '🟢 یادآوری ساعتی روشن' : '🔴 یادآوری ساعتی خاموش'), 'callback_data'=>'toggleDuplicateReceiptReminders']],
         [['text'=>'⬅️ بازگشت','callback_data'=>'botSettingsService']]
     ]], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -18427,9 +18430,15 @@ function addUser($server_id, $client_id, $protocol, $port, $expiryTime, $remark,
 // ===== V2Ray Store extra realtime reports + auto order approval =====
 function v2raystore_ensureAutoOrderColumns(){
     global $connection;
-    if(function_exists('v2raystore_schemaPatchDone') && v2raystore_schemaPatchDone('AUTO_ORDER_REPORTS_V7')) return;
+    if(function_exists('v2raystore_schemaPatchDone') && v2raystore_schemaPatchDone('AUTO_ORDER_REPORTS_V8')) return;
 
     $payColumns = [
+        'desk_missing'=>"ALTER TABLE pays ADD desk_missing TEXT NULL",
+        'desk_hold'=>"ALTER TABLE pays ADD desk_hold TINYINT NOT NULL DEFAULT 0",
+        'receipt_due'=>"ALTER TABLE pays ADD receipt_due INT UNSIGNED NOT NULL DEFAULT 0, ADD INDEX desk_due(receipt_due)",
+        'desk_seen'=>"ALTER TABLE pays ADD desk_seen INT UNSIGNED NOT NULL DEFAULT 0",
+        'desk_notice'=>"ALTER TABLE pays ADD desk_notice INT UNSIGNED NOT NULL DEFAULT 0",
+        'desk_settle'=>"ALTER TABLE pays ADD desk_settle TEXT NULL",
         'fail_due'=>"ALTER TABLE pays ADD fail_due INT UNSIGNED NOT NULL DEFAULT 0, ADD INDEX notice_due(fail_due)",
         'fail_sent'=>"ALTER TABLE pays ADD fail_sent TINYINT UNSIGNED NOT NULL DEFAULT 0",
         'auto_tries' => "ALTER TABLE pays ADD auto_tries TINYINT UNSIGNED NOT NULL DEFAULT 0",
@@ -18472,8 +18481,9 @@ function v2raystore_ensureAutoOrderColumns(){
         }
     }
 
+    $connection->query("CREATE TABLE IF NOT EXISTS desk_expired (uid BIGINT PRIMARY KEY, ended BIGINT NOT NULL) ENGINE=InnoDB");
     $connection->query("CREATE TABLE IF NOT EXISTS cfg_ops (nonce CHAR(24) PRIMARY KEY,oid BIGINT NOT NULL,actor BIGINT NOT NULL,stamp BIGINT NOT NULL,details TEXT NOT NULL,stage VARCHAR(16) NOT NULL,INDEX(oid,stamp)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-    if(function_exists('v2raystore_markSchemaPatchDone')) v2raystore_markSchemaPatchDone('AUTO_ORDER_REPORTS_V7');
+    if(function_exists('v2raystore_markSchemaPatchDone')) v2raystore_markSchemaPatchDone('AUTO_ORDER_REPORTS_V8');
 }
 v2raystore_ensureAutoOrderColumns();
 
@@ -21265,9 +21275,10 @@ function v2raystore_markPayReceiptSent($hashId, $receiptFileId = null){
     $now = time();
     $receiptFileId = trim((string)$receiptFileId);
     if($receiptFileId !== ''){
-        $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'sent', `sent_date` = ?, `receipt_file_id` = ?, `approval_error` = NULL, `approval_error_date` = 0 WHERE `hash_id` = ? AND `state` IN ('pending','sent') AND COALESCE(`payid`,'') = ''");
+        $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'sent', `sent_date` = ?, `receipt_file_id` = ?, desk_hold=?,desk_missing=NULL,receipt_due=UNIX_TIMESTAMP()+300,desk_seen=0, `approval_error` = NULL, `approval_error_date` = 0 WHERE `hash_id` = ? AND `state` IN ('pending','sent') AND COALESCE(`payid`,'') = ''");
         if(!$stmt) return false;
-        $stmt->bind_param('iss', $now, $receiptFileId, $hashId);
+        $hold=v2deskStrict()?1:0;
+        $stmt->bind_param('isis', $now, $receiptFileId, $hold, $hashId);
     }else{
         $stmt = $connection->prepare("UPDATE `pays` SET `state` = 'sent', `sent_date` = ?, `approval_error` = NULL, `approval_error_date` = 0 WHERE `hash_id` = ? AND `state` IN ('pending','sent') AND COALESCE(`payid`,'') = ''");
         if(!$stmt) return false;
@@ -21959,7 +21970,11 @@ function v2raystore_processCartToCartReceiptUpload($hashId, $stepPrefix, $fileId
     try{ $adminSend = v2raystore_sendAdminPaymentPhoto($hashId, $fileId, $msg, $keyboard, 'HTML', $uid); }
     catch(Throwable $e){ error_log('Saved receipt admin delivery deferred'); $adminSend = ['ok'=>false]; }
 
-    // تشخیص فقط برای هشدار است و هیچ‌وقت نتیجهٔ ثبت رسید/سفارش را تغییر نمی‌دهد.
+    try{
+        $missing=array_diff(v2raystore_getOrderAdminRecipients(),array_column($adminSend['messages']??[],0));
+        eqSql("UPDATE pays SET receipt_due=?,desk_missing=? WHERE id=? AND BINARY receipt_file_id=?",
+            $missing?time()+180:0,json_encode(array_values($missing)),$pay['id'],$fileId);
+    }catch(Throwable $e){error_log('Receipt queue update failed');}
     $duplicate = [];
     if(!empty($receiptSettings['enabled'])){
         try{
@@ -21968,6 +21983,8 @@ function v2raystore_processCartToCartReceiptUpload($hashId, $stepPrefix, $fileId
             $duplicate = v2raystore_registerReceiptFingerprint($hashId, $uid, $fileUniqueId, $contentHash);
             $duplicate['issues'] = array_values(array_unique(array_merge($duplicate['issues'] ?? [], $fingerprints['issues'] ?? [])));
             $duplicate['incomplete'] = !empty($duplicate['incomplete']) || !empty($duplicate['issues']);
+            $hold=!empty($duplicate['duplicate'])?2:(!empty($duplicate['incomplete'])?3:0);
+            eqSql("UPDATE pays SET desk_hold=? WHERE id=? AND BINARY receipt_file_id=? AND desk_hold=1 AND state='sent'",$hold,$pay['id'],$fileId);
             v2receipt_markHistory($hashId, $fileId, $pay['sent_date'], $contentHash !== '');
             if(!empty($duplicate['duplicate']) || !empty($duplicate['incomplete'])) v2raystore_warnDuplicateReceipt($duplicate, $adminSend['messages'] ?? [], $hashId);
         }catch(Throwable $e){ error_log('Optional receipt check deferred; receipt already saved'); }
@@ -23086,7 +23103,9 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
 
     // وضعیت واقعی قبل از تمدید را یک بار می‌خوانیم. در حالت ریست برای گزارش استفاده می‌شود
     // و در حالت افزایشی fallback امن حجم است اگر آمار لحظه‌ای پنل موقتاً total=0 برگرداند.
-    $preRenewRemain = function_exists('v2raystore_getOrderRemainingSummary') ? v2raystore_getOrderRemainingSummary($order) : null;
+    $preRenewRemain = ($renewSnapshot['volume_source']??'')==='panel' && array_key_exists('remaining_gb',$renewSnapshot)
+        ? ['remaining_gb'=>$renewSnapshot['remaining_gb']]
+        : v2raystore_getOrderRemainingSummary($order);
 
     // فقط برای حالت تمدید ریست: مقدار حجم/روز قبل از تمدید را قبل از تغییر پنل ذخیره کن تا در گزارش گروه بیاید.
     $renewPreviousVolumeText = '';
@@ -23097,8 +23116,7 @@ function v2raystore_approveRenewAccountPayByHash($hashId, $auto = false){
         $renewPreviousDaysText = trim((string)($preRenewRemain['remaining_days_text'] ?? ''));
     }
     if($renewPreviousVolumeText === ''){
-        $oldAmountBytes = max(0, intval($order['amount'] ?? 0));
-        $renewPreviousVolumeText = $oldAmountBytes > 0 ? v2raystore_formatGbForReport($oldAmountBytes / 1073741824) : 'نامحدود';
+        $renewPreviousVolumeText = v2deskRemain($renewSnapshot);
     }
     if($renewPreviousDaysText === '') $renewPreviousDaysText = v2raystore_formatRemainingDaysText($currentExpire);
 
@@ -23970,10 +23988,10 @@ function v2raystore_approveIncreaseDayPayByHash($hashId, $auto = false){
 
 function v2raystore_recoverStuckAutoProcessingOrders($olderThanSeconds = 300){
     global $connection;
-    $olderThanSeconds = max(1800, intval($olderThanSeconds));
+    $olderThanSeconds = max(900, intval($olderThanSeconds));
     $recentProcessingCutoff = time() - $olderThanSeconds;
     $legacyStuckCutoff = time() - max(900, $olderThanSeconds * 3);
-    $stmt = @$connection->prepare("UPDATE `pays` SET fail_due=IF(state='auto_processing' AND auto_tries>0,UNIX_TIMESTAMP(),fail_due), state='approval_review', approval_error='تأیید خودکار ناتمام مانده؛ وضعیت پنل را بررسی کنید.', `approval_error_date` = UNIX_TIMESTAMP() WHERE `state` IN ('auto_processing','processing','wallet_processing','cancel_processing') AND ((COALESCE(`approval_error_date`,0) > 0 AND `approval_error_date` <= ?) OR (COALESCE(`approval_error_date`,0) = 0 AND COALESCE(NULLIF(`sent_date`,0), `request_date`, 0) <= ?))");
+    $stmt = @$connection->prepare("UPDATE `pays` SET desk_notice=IF(state='auto_processing',0,UNIX_TIMESTAMP()),fail_due=IF(state='auto_processing' AND auto_tries>0,UNIX_TIMESTAMP(),fail_due), state='approval_review', approval_error='عملیات ناتمام مانده؛ وضعیت پنل و پرداخت را بررسی کنید.', `approval_error_date` = UNIX_TIMESTAMP() WHERE `state` IN ('auto_processing','processing','wallet_processing','cancel_processing') AND ((COALESCE(`approval_error_date`,0) > 0 AND `approval_error_date` <= ?) OR (COALESCE(`approval_error_date`,0) = 0 AND COALESCE(NULLIF(`sent_date`,0), `request_date`, 0) <= ?))");
     if(!$stmt) return 0;
     $stmt->bind_param('ii', $recentProcessingCutoff, $legacyStuckCutoff);
     $stmt->execute();
@@ -24012,7 +24030,7 @@ function v2raystore_processAutoApproveOrders($force = false, $limit = 3){
     }
     $typeSql = function_exists('v2raystore_getAutoApproveEnabledSqlCondition') ? v2raystore_getAutoApproveEnabledSqlCondition() : "(`type` IN ('BUY_SUB','RENEW_SCONFIG') OR `type` LIKE 'INCREASE_VOLUME_%')";
     if(trim((string)$typeSql) === '') return ['processed'=>0, 'messages'=>['هیچ موردی برای تأیید خودکار روشن نیست.']];
-    $stmt = $connection->prepare("SELECT * FROM `pays` WHERE state = 'sent' AND auto_tries<3 AND {$typeSql}{$blockedSql}{$newOnlySql} AND (COALESCE(`approval_error_date`,0) <= UNIX_TIMESTAMP() - 300 OR COALESCE(`approval_error`,'') = '') AND COALESCE(NULLIF(`sent_date`,0), `request_date`, 0) > 0 AND COALESCE(NULLIF(`sent_date`,0), `request_date`, 0) <= ? ORDER BY COALESCE(NULLIF(`sent_date`,0), `request_date`) ASC LIMIT $limit");
+    $stmt = $connection->prepare("SELECT * FROM `pays` WHERE state = 'sent' AND desk_hold=0 AND auto_tries<3 AND {$typeSql}{$blockedSql}{$newOnlySql} AND (COALESCE(`approval_error_date`,0) <= UNIX_TIMESTAMP() - 300 OR COALESCE(`approval_error`,'') = '') AND COALESCE(NULLIF(`sent_date`,0), `request_date`, 0) > 0 AND COALESCE(NULLIF(`sent_date`,0), `request_date`, 0) <= ? ORDER BY COALESCE(NULLIF(`sent_date`,0), `request_date`) ASC LIMIT $limit");
     if(!$stmt) return ['processed'=>0, 'messages'=>['خطا در دریافت سفارش‌های در انتظار.']];
     $stmt->bind_param('i', $cutoff);
     $stmt->execute();
@@ -24025,7 +24043,7 @@ function v2raystore_processAutoApproveOrders($force = false, $limit = 3){
         $hash = $pay['hash_id'];
         $processingStartedAt = time();
         $tries=(int)$pay['auto_tries'];
-        $stmt = $connection->prepare("UPDATE pays SET state='auto_processing',auto_tries=auto_tries+1,approval_error=NULL,approval_error_date=? WHERE hash_id=? AND state='sent' AND auto_tries=$tries AND auto_tries<3");
+        $stmt = $connection->prepare("UPDATE pays SET state='auto_processing',auto_tries=auto_tries+1,approval_error=NULL,approval_error_date=? WHERE hash_id=? AND state='sent' AND desk_hold=0 AND auto_tries=$tries AND auto_tries<3");
         if(!$stmt) continue;
         $stmt->bind_param('is', $processingStartedAt, $hash);
         $stmt->execute();
