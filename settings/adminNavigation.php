@@ -131,6 +131,8 @@ function v2raystore_adminMenuTree(){
             ['📦 مدیریت پلن‌ها','backplan'],['🔄 به‌روزرسانی کانفیگ‌ها','updateConfigsMenu'],
             ['🧾 تأیید خودکار','autoApproveOrdersMenu'],['📤 ارسال سریع بکاپ','quickReportBackupNow']]]
     ];
+    if(!empty($GLOBALS['admin']) && (int)$GLOBALS['admin']===(int)($GLOBALS['from_id']??0))
+        $tree['PaymentChecks'][2][]=['🧹 رد همهٔ رسیدهای قدیمی','oldRcpt'];
     if(($GLOBALS['v2seg_shared_context']??'')==='new'){
         $tree['UserOperations'][2]=[
             ['🔎 جستجوی کاربر','userReports'],['🚫 مسدودی کاربران','adminBlocksMenu'],
@@ -218,6 +220,9 @@ function v2raystore_captureFormOrigin($value, $field){
     $key = 'FORM_ORIGIN_' . (int)$from_id;
     if($value === 'none'){
         $origin = json_decode(v2raystore_getSettingValue($key, ''), true);
+        if(!isset($update->callback_query) && ($userInfo['step']??'')==='deskSearch' && !empty($origin['nav_path'])){
+            $GLOBALS['navState']=['path'=>$origin['nav_path'],'staff'=>true,'back'=>false,'data'=>'desk_findpage_0'];
+        }
         if(!empty($origin['menu'])) $GLOBALS['v2raystore_form_return_menu'] = $origin['menu'];
         $GLOBALS['v2raystore_form_return_user'] = (int)$from_id;
         if(!isset($update->callback_query) && !empty($origin['group'])) $GLOBALS['v2seg_shared_context'] = $origin['group'];
@@ -234,10 +239,11 @@ function v2raystore_captureFormOrigin($value, $field){
     $snapshot = [
         'text'=>(string)$message->text,
         'entities'=>$message->entities ?? [],
-        'reply_markup'=>$message->reply_markup,
+        'reply_markup'=>$GLOBALS['navOriginal']??$message->reply_markup,
         'time'=>time(),
         'menu'=>v2raystore_adminMenuFromMarkup($message->reply_markup) ?: v2raystore_markupBackDestination($message->reply_markup),
         'group'=>v2raystore_markupCustomerGroup($message->reply_markup),
+        'nav_path'=>$GLOBALS['navState']['path']??[],
         'version'=>2,
     ];
     v2raystore_setSettingValue($key, json_encode($snapshot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
@@ -418,7 +424,7 @@ function v2raystore_markupBackDestination($markup){
 function v2raystore_normalizeAdminCallback(){
     global $from_id,$admin,$userInfo,$data,$update;
     if((int)$from_id!==(int)$admin && empty($userInfo['isAdmin']))return;
-    if(isset($update->callback_query)){
+    if(isset($update->callback_query) && empty($GLOBALS['navState']['back']) && !isset($GLOBALS['v2seg_shared_context'])){
         $group=v2raystore_markupCustomerGroup($update->callback_query->message->reply_markup??null);
         if($group)$GLOBALS['v2seg_shared_context']=$group;
     }

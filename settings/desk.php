@@ -153,6 +153,8 @@ function v2deskList($kind,$page){
     }else{
         $where=$kind==='queue'?v2deskFailed():v2deskProblem().($kind==='seen'?' AND desk_seen>0':' AND desk_seen=0');
         $q=eqSql("SELECT 'pay' kind,id ref,user_id uid,hash_id label,state,auto_tries FROM pays WHERE $where ORDER BY id DESC".$limit);
+        if($kind==='errors' && (int)$GLOBALS['admin']===(int)$GLOBALS['from_id'])
+            $rows[]=[['text'=>'🧹 رد همهٔ رسیدهای قدیمی','callback_data'=>'oldRcpt']];
         if($kind==='errors')$rows[]=[v2deskBtn('📂 بررسی‌شده‌ها','seen_0'),v2deskBtn('تازه‌سازی','errors_'.$page)];
         if($kind==='queue')$msg.="\nشامل پیام‌های زمان‌بندی‌شده و ارسال‌های ناموفق است.";
     }
