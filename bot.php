@@ -61,7 +61,9 @@ if($robotState == "off" && $from_id != $admin){
     sendMessage($mainValues['bot_is_updating']);
     exit();
 }
+v2navStart();
 v2raystore_normalizeAdminCallback();
+v2oldHandle();
 v2deskHandle();
 v2seg_reportRoute();
 v2raystore_handleAdminNavigation();
@@ -13579,7 +13581,7 @@ if(preg_match('/^manualReceiptDecline\|([^|]+)\|(\d+)\|(\d+)$/', $userInfo['step
         exit();
     }
     $declineResult = function_exists('v2raystore_declinePayByHash') ? v2raystore_declinePayByHash($hashId, $reason) : ['ok'=>false, 'message'=>'تابع رد سفارش در دسترس نیست.'];
-    if(empty($declineResult['ok'])){
+    if(empty($declineResult['ok']) || !empty($declineResult['already'])){
         setUser();
         sendMessage('❌ ' . ($declineResult['message'] ?? 'رد درخواست ناموفق بود.'), $removeKeyboard, 'HTML');
         exit();

@@ -15,6 +15,7 @@ require_once __DIR__ . '/settings/clientIdentity.php';
 require_once __DIR__ . '/settings/configHistory.php';
 require_once __DIR__ . '/settings/adminService.php';
 require_once __DIR__ . '/settings/desk.php';
+require_once __DIR__ . '/settings/navigation.php';
 require_once __DIR__ . '/settings/orderIntegrity.php';
 require_once __DIR__ . '/settings/paymentDelivery.php';
 require_once __DIR__ . '/settings/serviceSafety.php';
@@ -10229,6 +10230,7 @@ function v2raystore_fallbackCopyTextButtonsFromMarkup($markup){
 }
 
 function bot($method, $datas = []){
+    if(isset($datas["reply_markup"],$GLOBALS["navState"])) v2navOut($method,$datas);
     global $botToken;
     $url = "https://api.telegram.org/bot" . $botToken . "/" . $method;
 
@@ -18430,7 +18432,7 @@ function addUser($server_id, $client_id, $protocol, $port, $expiryTime, $remark,
 // ===== V2Ray Store extra realtime reports + auto order approval =====
 function v2raystore_ensureAutoOrderColumns(){
     global $connection;
-    if(function_exists('v2raystore_schemaPatchDone') && v2raystore_schemaPatchDone('AUTO_ORDER_REPORTS_V8')) return;
+    if(function_exists('v2raystore_schemaPatchDone') && v2raystore_schemaPatchDone('AUTO_ORDER_REPORTS_V9')) return;
 
     $payColumns = [
         'desk_missing'=>"ALTER TABLE pays ADD desk_missing TEXT NULL",
@@ -18481,9 +18483,11 @@ function v2raystore_ensureAutoOrderColumns(){
         }
     }
 
+    $connection->query("CREATE TABLE IF NOT EXISTS v2_nav (token CHAR(24) PRIMARY KEY, uid BIGINT, stamp INT, trail TEXT, INDEX(stamp)) ENGINE=InnoDB");
+    $connection->query("CREATE TABLE IF NOT EXISTS v2_old_receipts (token CHAR(24), uid BIGINT, stamp INT, cutoff INT, oid BIGINT, sent INT, fingerprint CHAR(64), PRIMARY KEY(token,oid), INDEX(stamp)) ENGINE=InnoDB");
     $connection->query("CREATE TABLE IF NOT EXISTS desk_expired (uid BIGINT PRIMARY KEY, ended BIGINT NOT NULL) ENGINE=InnoDB");
     $connection->query("CREATE TABLE IF NOT EXISTS cfg_ops (nonce CHAR(24) PRIMARY KEY,oid BIGINT NOT NULL,actor BIGINT NOT NULL,stamp BIGINT NOT NULL,details TEXT NOT NULL,stage VARCHAR(16) NOT NULL,INDEX(oid,stamp)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-    if(function_exists('v2raystore_markSchemaPatchDone')) v2raystore_markSchemaPatchDone('AUTO_ORDER_REPORTS_V8');
+    if(function_exists('v2raystore_markSchemaPatchDone')) v2raystore_markSchemaPatchDone('AUTO_ORDER_REPORTS_V9');
 }
 v2raystore_ensureAutoOrderColumns();
 
