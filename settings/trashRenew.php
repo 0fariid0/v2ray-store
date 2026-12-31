@@ -73,7 +73,7 @@ function v2trashDetails($order,$info,$adminView){
         ."\n📦 حجم کل: ".($total?$fmt($total):'نامحدود')
         ."\n📊 مصرف: ".$fmt($used)."\n🔋 باقی‌مانده: ".($total?$fmt(max(0,$total-$used)):'نامحدود')
         ."\n📅 انقضا: ".($v['expiryTime']>0?$date($v['expiryTime']):($v['expiryTime']<0?'از اولین اتصال':'نامحدود'))
-        ."\n⏳ مهلت بازیابی: ".$date($v['until'])."\nبا تأیید تمدید، همین سرویس بازیابی می‌شود.";
+        .("\n⏳ ".(!empty($v['purgePaused'])?'حذف خودکار متوقف است':'مهلت بازیابی: '.$date($v['until'])))."\nبا تأیید تمدید، همین سرویس بازیابی می‌شود.";
     $trial=v2trialOrder($order);
     if($trial)$msg=$adminView?explode("\n⏳",$msg,2)[0]:v2trialMessage();
     $keys=[];

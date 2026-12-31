@@ -22,7 +22,7 @@ function tqMenu($cb,$text,$mid){
     setUser();
     $p=eqPolicy(2);$on=$p['enabled'];$days=(int)$p['grace'];
     $msg="<b>♻️ حذف با سطل زباله</b>\n".($on?'🟢 فعال':'🔴 خاموش')." • انتقال: ".($days?"$days روز بعد از اتمام":"اولین بررسی پس از اتمام");
-    $msg.="\nفقط سرویس‌هایی که بعد از شروع پایش تمام شوند. با روشن کردن این حالت، حذف قبلی متوقف می‌شود.\nمهلت تمدید: ۷ روز از انتقال، طبق پنل 3x-ui نسخه 3.9.40. خاموش کردن، مهلت موارد داخل سطل را متوقف نمی‌کند.";
+    $msg.="\nفقط سرویس‌هایی که بعد از شروع پایش تمام شوند. با روشن کردن این حالت، حذف قبلی متوقف می‌شود.\nتوقف حذف را از پنل انجام دهید. خاموش کردن ربات، شمارش پنل را متوقف نمی‌کند.";
     if($on){
         $msg.="\nآخرین پایش: ".($p['tick']?eqDate($p['tick']):'در انتظار اجرا');
         if(max($p['started'],$p['tick'])<time()-180)$msg.="\n⚠️ اجرای cleanOldConfigsWorker.php را بررسی کنید.";
@@ -34,10 +34,18 @@ function tqMenu($cb,$text,$mid){
     $msg.="\n\nدر انتظار: ".($count-$archived)." • در سطل: ".(int)$archived;
     $last=max(0,(int)ceil($count/5)-1);
     $page=preg_match('/Page(\d+)$/D',(string)$cb,$m)?min($last,(int)$m[1]):0;
-    $q=eqSql('SELECT w.*'.$from.' ORDER BY w.ended,w.oid LIMIT 5 OFFSET '.($page*5));
+    $states=[];
+    $servers=eqSql("SELECT DISTINCT o.server_id".$from);
+    while($server=$servers->fetch_row()){
+        $sid=(int)$server[0];
+        $mode=explode(':',v2raystore_getSettingValue('TRASH_STATUS_'.$sid,''))[0];
+        $states[$sid]=match($mode){'paused'=>'⏸ حذف در پنل متوقف است','running'=>'','unknown'=>'⚠️ وضعیت پنل نامشخص؛ حذف متوقف است',default=>'در انتظار بررسی پنل'};
+        if($states[$sid])$msg.="\nسرور $sid: ".$states[$sid];
+    }
+    $q=eqSql('SELECT w.*,o.server_id'.$from.' ORDER BY w.ended,w.oid LIMIT 5 OFFSET '.($page*5));
     while($w=$q->fetch_assoc()){
         $msg.="\n\n🔹 <code>".v2raystore_h($w['mail'])."</code> • ".eqReason($w['reason'])."\n";
-        $msg.=match($w['phase']){
+        $msg.=$states[$w['server_id']]?:match($w['phase']){
             'archived'=>'مهلت بازیابی: '.eqDate((int)$w['notice']),
             'checking'=>'در انتظار تأیید پنل',
             default=>($w['notice']?:'انتقال: '.eqDate($w['ended']+$days*86400))
@@ -60,8 +68,45 @@ function tqMenu($cb,$text,$mid){
     return true;
 }
 
-// Probe an absent random identity. Never call /del on a panel that does
-// not implement the fork's authenticated trash contract.
+// Missing status must never be treated as permission to delete.
+function tqStatus($server,$fresh=false){
+    static $cache=[];
+    $sid=(int)$server['id'];
+    if(!$fresh && array_key_exists($sid,$cache))return $cache[$sid];
+    $cache[$sid]=null;
+    $r=v2viewScope(fn()=>v2raystore_sanaeiRequestJson($server,'/panel/api/clients/trash/status'),3.0);
+    $v=$r['obj']??null;
+    if(($r['success']??false)!==true || !is_bool($v['purgePaused']??null)
+        || ($v['retentionDays']??null)!==7 || !is_int($v['resumedAt']??0))return null;
+    return $cache[$sid]=$v;
+}
+function tqRunning($server,$fresh=false){
+    return (tqStatus($server,$fresh)['purgePaused']??null)===false;
+}
+function tqSyncStatus($server){
+    $sid=(int)$server['id'];
+    $key='TRASH_STATUS_'.$sid;
+    $state=tqStatus($server,true);
+    $prev=v2raystore_getSettingValue($key,'');
+    $mode=$state===null?'unknown':($state['purgePaused']?'paused':'running');
+    $resume=(int)($state['resumedAt']??0);
+    $value=$mode.':'.$resume;
+    if($prev===$value)return;
+    if($mode==='running'){
+        // Panel clock is authoritative, even if a full stop/start happened between scans.
+        if($resume>0){
+            $deadline=intdiv($resume,1000)+604800;
+            eqSql("UPDATE trash_watch w JOIN orders_list o ON o.id=w.oid
+                SET w.next_try=IF(w.next_try>=CAST(w.notice AS UNSIGNED),?,w.next_try),w.notice=?
+                WHERE o.server_id=? AND w.phase='archived' AND CAST(w.notice AS UNSIGNED)<?",
+                $deadline+2,$deadline,$sid,$deadline);
+        }elseif($prev!==''){
+            eqSql("UPDATE trash_watch w JOIN orders_list o ON o.id=w.oid SET w.next_try=0
+                WHERE o.server_id=? AND w.phase='archived'",$sid);
+        }
+    }
+    v2raystore_setSettingValue($key,$value);
+}
 function tqSupported($server){
     static $cache=[];
     $id=$server['id'];
@@ -128,6 +173,12 @@ function tqProcess($id,$p){
     if(!$o||!$w)return;
     $s=v2raystore_orderServerConfig($o['server_id']);
     if(($s['type']??'')!=='sanaei_new'||eqFingerprint($o,$s)!==$w['fingerprint'])return;
+    if(!tqRunning($s)){
+        eqSql("UPDATE trash_watch w JOIN orders_list o ON o.id=w.oid SET w.next_try=?
+            WHERE o.server_id=? AND w.phase IN ('queued','checking','archived') AND w.next_try<=?",
+            time()+60,$s['id'],time());
+        return;
+    }
     if($w['phase']==='queued'){
         if(!$p['enabled'] || $w['generation']!=$p['generation'] || !$w['ended'])return;
         if(eqTest($o) && v2raystore_getTestAccountAutoDeleteState()!=='on')return;
@@ -137,6 +188,7 @@ function tqProcess($id,$p){
         }
         $current=v2safeOrder($id);
         if(!$current||$current['status']!=1||eqFingerprint($current,$s)!==$w['fingerprint'])return;
+        if(!tqRunning($s,true))return;
         if(eqSql("UPDATE trash_watch w JOIN expiry_policy p ON p.id=2
             SET w.phase='checking',w.notice=NULL,w.next_try=?
             WHERE w.oid=? AND w.phase='queued' AND p.enabled=1 AND p.generation=? AND w.ended+86400*p.grace<=?",
@@ -150,9 +202,9 @@ function tqProcess($id,$p){
     if(!$v){
         $live=eqRead($o,$s,$w['mail']);
         if($live){
-            if($w['phase']==='checking' && eqClock($live,time()) && $live['quota']==$w['quota'] && $live['expiry']==$w['expiry'] && $live['used']>=$w['used']){
-                eqSql("UPDATE trash_watch SET phase='queued',next_try=?,notice='انتقال تأیید نشد؛ تلاش مجدد' WHERE oid=?",time()+300,$id);
-            }else eqSql('DELETE FROM trash_watch WHERE oid=?',$id);
+            $why=eqClock($live,time());
+            eqSql("UPDATE trash_watch SET phase=?,reason=?,ended=0,notice=NULL,next_try=0 WHERE oid=? AND phase IN ('archived','checking')",
+                $why?'excluded':'live',$why,$id);
             return;
         }
         if($v===false && $w['phase']==='archived' && (int)$w['notice']>0 && time()>=(int)$w['notice']){
@@ -162,7 +214,7 @@ function tqProcess($id,$p){
         return;
     }
     $deadline=intdiv($v['until'],1000);
-    if($deadline<=time())return;
+    if(!empty($v['purgePaused']) || $deadline<=time())return;
     if($w['phase']==='checking'){
         eqSql("UPDATE trash_watch SET phase='archived',notice=?,quota=?,used=?,expiry=?,next_try=? WHERE oid=?",
             $deadline,$v['totalBytes'],$v['up']+$v['down'],v2raystore_panelExpiryToSeconds($v['expiryTime']),time()+60,$id);
@@ -174,7 +226,8 @@ function tqProcess($id,$p){
 
 function tqRun($p){
     $until=microtime(true)+15;
-    if($p['enabled'])eqScan($p,$until);
+    eqScan($p,$until);
+    if(microtime(true)>=$until)return;
     $q=eqSql("SELECT oid FROM trash_watch WHERE next_try<=? AND
         (phase IN ('checking','archived') OR (?=1 AND phase='queued' AND generation=? AND ended>0 AND ended<=?))
         ORDER BY next_try,ended,oid LIMIT 5",time(),$p['enabled'],$p['generation'],time()-86400*$p['grace']);

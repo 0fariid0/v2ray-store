@@ -241,6 +241,7 @@ function eqFinish($o,$server,$w,$trash=false){
         else eqSql("UPDATE expiry_watch SET next_try=? WHERE oid=? AND phase='checking'",$due,$o['id']);
         return;
     }
+    if($trash && !tqRunning($server,true))return;
     $connection->begin_transaction();
     try{
         if(eqSql('DELETE FROM orders_list WHERE id=? AND userid=? AND server_id=? AND BINARY uuid=? AND status=1',$o['id'],$o['userid'],$o['server_id'],$o['uuid'])!==1)throw new RuntimeException();
@@ -335,6 +336,7 @@ function eqScanServer($server,$p,$until){
     $table=$trash?'trash_watch':'expiry_watch';
     $sid=$server['id'];$gen=(int)$p['generation'];
     $allowTests=v2raystore_getTestAccountAutoDeleteState()==='on';
+    if($trash)tqSyncStatus($server);
     $index=eqIndex($server);
     if($index===null)return [0,0,1,0];
     if(eqPolicy($p['id'])['generation']!=$gen)return [0,0,0,0];
@@ -353,10 +355,18 @@ function eqScanServer($server,$p,$until){
     while($o=$q->fetch_assoc()){
         $id=(int)$o['id'];
         if($trash && in_array($o['phase'],['checking','archived'],true)){
-            if(isset($index[$o['uuid']]['used']) && !eqClock($index[$o['uuid']],$now)){
-                eqSql("DELETE FROM trash_watch WHERE oid=? AND phase IN ('checking','archived')",$id);
-            }else continue;
+            $v=$index[$o['uuid']]??null;
+            if(!$v || !empty($duplicates[$v['mail']]) || $o['fingerprint']!==eqFingerprint($o,$server))continue;
+            // A restored, still exhausted client must first become live again.
+            // Use the existing bulk list; no per-client requests or notifications.
+            $reason=isset($v['used'])?eqClock($v,$now):'unknown';
+            $batch[]=[$id,$o['fingerprint'],$gen,$reason?'excluded':'live',0,$reason,
+                $v['quota']??$o['quota'],$v['expiry']??$o['expiry'],$v['used']??$o['used'],$v['mail']];
+            if(count($batch)>=100)eqStoreBatch($batch,$table);
+            $seen++;
+            continue;
         }
+        if($trash && !$p['enabled'])continue;
         if(!$allowTests && eqTest($o)){
             if($o['phase'] && $o['phase']!=='checking')eqSql("DELETE FROM $table WHERE oid=?",$id);
             continue;
@@ -392,15 +402,17 @@ function eqScan($p,$until){
     $gen=$p['generation'];
     eqSql('UPDATE expiry_runtime r JOIN expiry_policy p ON p.id=r.id SET r.tick=? WHERE p.id=? AND p.generation=?',time(),$p['id'],$gen);
     eqSql("DELETE w FROM $table w LEFT JOIN orders_list o ON o.id=w.oid WHERE o.id IS NULL OR o.status<>1");
+    $onlyArchived=$p['id']==2 && !$p['enabled'];
+    $filter=$onlyArchived?" AND EXISTS(SELECT 1 FROM trash_watch tw WHERE tw.oid=o.id AND tw.phase IN ('checking','archived'))":"";
     $servers=eqSql("SELECT s.*,h.fallback_id FROM server_config s
         LEFT JOIN expiry_health h ON h.sid=s.id AND h.generation=?
-        WHERE s.type='sanaei_new' AND EXISTS(SELECT 1 FROM orders_list o WHERE o.server_id=s.id AND o.status=1)
+        WHERE s.type='sanaei_new' AND EXISTS(SELECT 1 FROM orders_list o WHERE o.server_id=s.id AND o.status=1 $filter)
         ORDER BY COALESCE(h.stamp,0),s.id",$gen);
     while($server=$servers->fetch_assoc()){
         if(eqPolicy($p['id'])['generation']!=$gen)return;
         try{[$seen,$missing,$failed,$cursor]=eqScanServer($server,$p,$until);}
         catch(Throwable $e){$seen=$missing=$cursor=0;$failed=1;}
-        eqSql("REPLACE INTO expiry_health(sid,generation,stamp,checked,missing,failed,fallback_id) VALUES(?,?,?,?,?,?,?)",
+        if(!$onlyArchived)eqSql("REPLACE INTO expiry_health(sid,generation,stamp,checked,missing,failed,fallback_id) VALUES(?,?,?,?,?,?,?)",
             $server['id'],$gen,time(),$seen,$missing,$failed,$cursor);
         if(microtime(true)>=$until)break;
     }
